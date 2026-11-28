@@ -910,6 +910,23 @@ def _env_temp_dir(env: Any) -> str:
     return "/tmp"
 
 
+def _publish_rpc_response(env, response_path: str, response: str) -> None:
+    """Write a response in bounded shell arguments and publish it atomically."""
+    encoded = base64.b64encode(response.encode("utf-8")).decode("ascii")
+    destination = shlex.quote(response_path)
+    temporary = shlex.quote(f"{response_path}.tmp")
+    chunk_size = 64 * 1024  # Keep each encoded chunk below the shell argv limit.
+    for offset in range(0, max(1, len(encoded)), chunk_size):
+        chunk = encoded[offset:offset + chunk_size]
+        redirect = ">" if offset == 0 else ">>"
+        command = f"printf '%s' '{chunk}' | base64 -d {redirect} {temporary}"
+        if offset + chunk_size >= len(encoded):
+            command += f" && mv {temporary} {destination}"
+        result = env.execute(command, cwd="/", timeout=60)
+        if result["returncode"] != 0:
+            raise OSError("Could not write RPC response")
+
+
 def _rpc_poll_loop(
     env,
     rpc_dir: str,
@@ -920,6 +937,7 @@ def _rpc_poll_loop(
     allowed_tools: frozenset,
     stop_event: threading.Event,
     rpc_token: str,
+    rpc_errors: list[str],
 ):
     """Poll the remote filesystem for tool call requests and dispatch them.
 
@@ -988,7 +1006,12 @@ def _rpc_poll_loop(
                 seq = request.get("seq", 0)
                 seq_str = f"{seq:06d}"
                 res_file = f"{rpc_dir}/res_{seq_str}"
-                quoted_res_file = shlex.quote(res_file)
+
+                # Consume the request before invoking the handler. A failure
+                # publishing its result must never replay the tool call.
+                removed = env.execute(f"rm -f {quoted_req_file}", cwd="/", timeout=5)
+                if removed["returncode"] != 0:
+                    continue
 
                 # Enforce allow-list
                 if tool_name not in allowed_tools:
@@ -1028,21 +1051,22 @@ def _rpc_poll_loop(
                         "duration": round(call_duration, 2),
                     })
 
-                # Write response atomically (tmp + rename).
-                # Use echo piping (not stdin_data) because Modal doesn't
-                # reliably deliver stdin to chained commands.
-                encoded_result = base64.b64encode(
-                    tool_result.encode("utf-8")
-                ).decode("ascii")
-                env.execute(
-                    f"echo '{encoded_result}' | base64 -d > {quoted_res_file}.tmp"
-                    f" && mv {quoted_res_file}.tmp {quoted_res_file}",
-                    cwd="/",
-                    timeout=60,
-                )
-
-                # Remove the request file
-                env.execute(f"rm -f {quoted_req_file}", cwd="/", timeout=5)
+                try:
+                    _publish_rpc_response(env, res_file, tool_result)
+                except Exception as exc:
+                    message = (
+                        f"Response for {tool_name} call #{seq} could not be transferred. "
+                        "Check whether the call completed before rerunning it."
+                    )
+                    rpc_errors.append(message)
+                    logger.warning("execute_code: %s (%s)", message, type(exc).__name__)
+                    try:
+                        _publish_rpc_response(env, res_file, tool_error(message))
+                    except Exception as fallback_error:
+                        logger.warning(
+                            "execute_code: could not publish RPC diagnostic (%s)",
+                            type(fallback_error).__name__,
+                        )
 
         except Exception as e:
             if not stop_event.is_set():
@@ -1084,6 +1108,7 @@ def _execute_remote(
 
     tool_call_log: list = []
     tool_call_counter = [0]
+    rpc_errors: list[str] = []
     exec_start = time.monotonic()
     stop_event = threading.Event()
     rpc_thread = None
@@ -1128,7 +1153,7 @@ def _execute_remote(
             args=(
                 env, f"{sandbox_dir}/rpc", effective_task_id,
                 tool_call_log, tool_call_counter, max_tool_calls,
-                sandbox_tools, stop_event, rpc_token,
+                sandbox_tools, stop_event, rpc_token, rpc_errors,
             ),
             daemon=True,
         )
@@ -1236,6 +1261,11 @@ def _execute_remote(
     elif exit_code != 0:
         result["status"] = "error"
         result["error"] = f"Script exited with code {exit_code}"
+
+    if rpc_errors:
+        if result["status"] == "success":
+            result["status"] = "error"
+        result["error"] = "\n".join(filter(None, [result.get("error"), *rpc_errors]))
 
     return json.dumps(result, ensure_ascii=False)
 
