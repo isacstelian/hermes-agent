@@ -18,6 +18,7 @@ import pytest
 import json
 import os
 import socket
+import subprocess
 import time
 
 os.environ["TERMINAL_ENV"] = "local"
@@ -218,6 +219,66 @@ class TestExecuteCodeRemoteTempDir(unittest.TestCase):
 
 
 @unittest.skipIf(sys.platform == "win32", "UDS not available on Windows")
+@pytest.mark.parametrize("parallel, fail_publish", [(False, False), (True, False), (True, True)])
+def test_remote_web_extract_batch_reports_each_response(tmp_path, monkeypatch, parallel, fail_publish):
+    class ShellBackend:
+        def get_temp_dir(self):
+            return str(tmp_path)
+
+        def execute(self, command, cwd=None, timeout=None):
+            if fail_publish and "base64 -d" in command and "/res_" in command and len(command) > 1000:
+                return {"output": "temporary write failed", "returncode": 1}
+            result = subprocess.run(
+                ["/bin/sh", "-c", command], cwd=cwd, timeout=timeout,
+                capture_output=True, text=True, check=False,
+            )
+            return {"output": result.stdout + result.stderr, "returncode": result.returncode}
+
+    calls = []
+
+    def web_extract(name, args, task_id=None):
+        assert name == "web_extract"
+        group = args["urls"][0]
+        calls.append(group)
+        text = "Ședință " * 1600 if group == "large" else "ok"
+        return json.dumps({"results": [{"content": text}] * (4 if group == "large" else 1)})
+
+    monkeypatch.setattr("tools.code_execution_tool._get_or_create_env", lambda _: (ShellBackend(), "docker"))
+    monkeypatch.setattr("tools.code_execution_tool._load_config", lambda: {"timeout": 15, "max_tool_calls": 6})
+    monkeypatch.setattr("model_tools.handle_function_call", web_extract)
+    code = f"""
+import threading
+from hermes_tools import web_extract
+
+def worker(group):
+    result = web_extract(urls=[group])
+    if 'error' in result:
+        print(group, 'error')
+    else:
+        print(group, sum(len(page['content']) for page in result['results']))
+
+workers = [threading.Thread(target=worker, args=(group,), daemon=True) for group in ('large', 'small')]
+for thread in workers:
+    thread.start()
+    if not {parallel!r}:
+        thread.join(timeout=3)
+for thread in workers:
+    thread.join(timeout=3)
+"""
+    result = json.loads(_execute_remote(code, "test-batch", ["web_extract"]))
+    assert "small 2" in result["output"], result
+    assert sorted(calls) == ["large", "small"], result
+    assert result["tool_calls_made"] == 2
+    assert result["exit_code"] == 0
+    if fail_publish:
+        assert "large error" in result["output"], result
+        assert result["status"] == "error"
+        assert "web_extract" in result["error"]
+    else:
+        assert "large 51200" in result["output"], result
+        assert result["status"] == "success", result
+
+
 class TestExecuteCode(unittest.TestCase):
     """Integration tests using the mock dispatcher."""
 
