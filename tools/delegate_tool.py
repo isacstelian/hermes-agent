@@ -31,7 +31,7 @@ import weakref
 from concurrent.futures import (
     TimeoutError as FuturesTimeoutError,
 )
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
 from urllib.parse import urlsplit, urlunsplit
 
 from toolsets import TOOLSETS
@@ -2641,7 +2641,7 @@ def _run_single_child(
             _run_with_thread_capture,
         )
         try:
-            result = _child_future.result(timeout=child_timeout)
+            result = cast("dict[str, Any]", _child_future.result(timeout=child_timeout))
         except Exception as _timeout_exc:
             # No consumer boundary remains once this owner stops waiting for
             # the child. Close acceptance before any completion callback and
@@ -2763,6 +2763,14 @@ def _run_single_child(
             # is stuck on blocking I/O, wait=True would hang forever.
             _timeout_executor.shutdown(wait=False)
 
+        # Storage failures put a recovery notice in final_response. Keep the
+        # structured failure separate from the child's answer.
+        storage_failure = (
+            result
+            if result.get("turn_exit_reason") == "session_persistence_failed"
+            else None
+        )
+
         # T1-24: structured-output contract validation + ONE bounded retry.
         # Runs only when a schema was attached at dispatch; schema-less
         # delegations take none of these branches and their result entry
@@ -2773,7 +2781,7 @@ def _run_single_child(
         _schema_valid: Optional[bool] = None
         _schema_errors: List[str] = []
         _schema_retries = 0
-        if isinstance(_output_schema, dict):
+        if isinstance(_output_schema, dict) and storage_failure is None:
             from tools.delegation_output_schema import (
                 build_retry_message,
                 validate_output,
@@ -2820,9 +2828,13 @@ def _run_single_child(
                         result.get("messages"), list
                     ):
                         result["messages"] = result["messages"] + _retry_messages
-                    _schema_valid, _schema_errors = validate_output(
-                        _retry_text, _output_schema
-                    )
+                    if _retry_result.get("turn_exit_reason") == "session_persistence_failed":
+                        storage_failure = _retry_result
+                        _schema_errors = []
+                    else:
+                        _schema_valid, _schema_errors = validate_output(
+                            _retry_text, _output_schema
+                        )
 
         # Linearization boundary for registry steering. From this point on the
         # child cannot consume another steer. Closing under the registry lock
@@ -2862,6 +2874,9 @@ def _run_single_child(
 
         if interrupted:
             status = "interrupted"
+        elif storage_failure is not None:
+            status = "failed"
+            summary = None
         elif summary and not _empty_sentinel:
             # A summary means the subagent produced usable output.
             # exit_reason ("completed" vs "max_iterations") already
@@ -2911,6 +2926,8 @@ def _run_single_child(
         # Determine exit reason
         if interrupted:
             exit_reason = "interrupted"
+        elif storage_failure is not None:
+            exit_reason = "session_persistence_failed"
         elif completed:
             exit_reason = "completed"
         else:
@@ -2975,7 +2992,16 @@ def _run_single_child(
             else "unknown"
         )
         if status == "failed":
-            entry["error"] = result.get("error", "Subagent did not produce a response.")
+            failed_result = storage_failure if storage_failure is not None else result
+            if failed_result.get("failure_reason") == "session_persistence_failed:locked":
+                entry["error"] = (
+                    "The child stopped because session storage was busy. If the task is "
+                    "safe to rerun, retry the failed task on its own after a short pause."
+                )
+            else:
+                entry["error"] = failed_result.get(
+                    "error", "Subagent did not produce a response."
+                )
 
         # T1-24: schema-validation outcome — emitted ONLY when a schema was
         # requested, so legacy (schema-less) payloads keep their exact shape.
@@ -2995,11 +3021,12 @@ def _run_single_child(
         _missed_steer = result.get("pending_steer")
         if isinstance(_missed_steer, str) and _missed_steer.strip():
             entry["missed_steer"] = _missed_steer
-            _miss_note = (
-                "[steer did not land — the subagent finished before it could "
-                f"be delivered: {_missed_steer}]"
-            )
-            entry["summary"] = f"{summary}\n\n{_miss_note}" if summary else _miss_note
+            if storage_failure is None:
+                _miss_note = (
+                    "[steer did not land — the subagent finished before it could "
+                    f"be delivered: {_missed_steer}]"
+                )
+                entry["summary"] = f"{summary}\n\n{_miss_note}" if summary else _miss_note
 
         # Cross-agent file-state reminder.  If this subagent wrote any
         # files the parent had already read, surface it so the parent
@@ -3028,8 +3055,8 @@ def _run_single_child(
                             )
                             + "]"
                         )
-                        if entry.get("summary"):
-                            entry["summary"] = entry["summary"] + reminder
+                        if current_summary := entry.get("summary"):
+                            entry["summary"] = current_summary + reminder
                         else:
                             entry["stale_paths"] = mod_paths
         except Exception:
