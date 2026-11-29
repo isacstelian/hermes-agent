@@ -16,6 +16,8 @@ import json
 import threading
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from tools.delegate_tool import (
     DELEGATE_TASK_SCHEMA,
     _run_single_child,
@@ -258,6 +260,34 @@ class TestRunSingleChildSchemaValidation:
         assert entry["status"] == "failed"
         assert len(child.calls) == 1
         assert entry.get("schema_valid") is False
+
+    @pytest.mark.parametrize("failure_on_retry", [False, True])
+    def test_storage_failure_is_not_a_schema_validation_error(self, failure_on_retry):
+        child = _StubChild([])
+        child._delegate_output_schema = ADDRESS_SCHEMA
+        notice = "The turn was stopped because session storage was busy."
+        failure = {
+            "final_response": notice,
+            "error": notice,
+            "completed": False,
+            "failed": True,
+            "turn_exit_reason": "session_persistence_failed",
+            "failure_reason": "session_persistence_failed:locked",
+            "api_calls": 1,
+        }
+
+        responses = [failure]
+        if failure_on_retry:
+            responses.insert(0, {"final_response": "not json", "completed": True})
+        with patch.object(child, "run_conversation", side_effect=responses) as run:
+            entry = _run(child)
+
+        assert entry["status"] == "failed"
+        assert entry["summary"] is None
+        assert entry["exit_reason"] == "session_persistence_failed"
+        assert entry["schema_valid"] is False
+        assert "schema_errors" not in entry
+        assert run.call_count == (2 if failure_on_retry else 1)
 
 
 # ---------------------------------------------------------------------------
