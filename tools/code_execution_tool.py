@@ -1114,19 +1114,34 @@ def _execute_remote(
     rpc_thread = None
 
     try:
-        # Verify Python is available on the remote
+        # A backend failure can prevent the shell from running the probe at all.
         py_check = env.execute(
-            "command -v python3 >/dev/null 2>&1 && echo OK",
+            "if command -v python3 >/dev/null 2>&1; then echo HERMES_PYTHON3_FOUND; "
+            "else echo HERMES_PYTHON3_MISSING; fi",
             cwd="/", timeout=15,
         )
-        if "OK" not in py_check.get("output", ""):
+        probe_code = py_check.get("returncode", -1)
+        probe_lines = (py_check.get("output") or "").splitlines()
+        if probe_code != 0 or "HERMES_PYTHON3_FOUND" not in probe_lines:
+            if probe_code == 0 and "HERMES_PYTHON3_MISSING" in probe_lines:
+                error = (
+                    f"Python 3 was not found on PATH in the {env_type} terminal environment. "
+                    "Install Python 3 or add it to PATH before retrying execute_code."
+                )
+            else:
+                if probe_code == 124:
+                    reason = "timed out"
+                elif probe_code == 0:
+                    reason = "returned no result"
+                else:
+                    reason = f"failed (backend exit code {probe_code})"
+                error = (
+                    f"Python 3 check {reason} in the {env_type} backend. "
+                    "Check Python 3 with terminal in the same environment, then retry execute_code."
+                )
             return json.dumps({
                 "status": "error",
-                "error": (
-                    f"Python 3 is not available in the {env_type} terminal "
-                    "environment. Install Python to use execute_code with "
-                    "remote backends."
-                ),
+                "error": error,
                 "tool_calls_made": 0,
                 "duration_seconds": 0,
             })

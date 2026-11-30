@@ -150,7 +150,7 @@ class TestExecuteCodeRemoteTempDir(unittest.TestCase):
             def execute(self, command, cwd=None, timeout=None):
                 self.commands.append((command, cwd, timeout))
                 if "command -v python3" in command:
-                    return {"output": "OK\n"}
+                    return {"output": "HERMES_PYTHON3_FOUND\n", "returncode": 0}
                 if "python3 script.py" in command:
                     return {"output": "hello\n", "returncode": 0}
                 return {"output": ""}
@@ -188,7 +188,7 @@ class TestExecuteCodeRemoteTempDir(unittest.TestCase):
             def execute(self, command, cwd=None, timeout=None):
                 self.commands.append((command, cwd, timeout))
                 if "command -v python3" in command:
-                    return {"output": "OK\n"}
+                    return {"output": "HERMES_PYTHON3_FOUND\n", "returncode": 0}
                 if "python3 script.py" in command:
                     return {"output": "hello\n", "returncode": 0}
                 return {"output": ""}
@@ -216,6 +216,36 @@ class TestExecuteCodeRemoteTempDir(unittest.TestCase):
         # shlex.quote wraps values containing special characters in single quotes
         self.assertIn("TZ='US/Eastern; echo PWNED'", run_cmd,
                       "TZ value must be wrapped in single quotes by shlex.quote()")
+
+
+@pytest.mark.parametrize(
+    "probe_result, expected_error, recovery_hint",
+    [
+        ({"returncode": 124, "output": ""}, "Python 3 check timed out", "same environment"),
+        ({"returncode": 125, "output": "OK\n"}, "Python 3 check failed (backend exit code 125)", "same environment"),
+        ({"returncode": 0, "output": ""}, "Python 3 check returned no result", "same environment"),
+        (
+            {"returncode": 0, "output": "HERMES_PYTHON3_MISSING\n"},
+            "Python 3 was not found on PATH",
+            "Install Python 3",
+        ),
+    ],
+)
+def test_remote_python_probe_diagnostics(
+    tmp_path, monkeypatch, probe_result, expected_error, recovery_hint
+):
+    env = MagicMock()
+    env.get_temp_dir.return_value = str(tmp_path)
+    env.execute.return_value = probe_result
+    monkeypatch.setattr("tools.code_execution_tool._get_or_create_env", lambda _: (env, "docker"))
+
+    result = json.loads(_execute_remote("print('hello')", "python-probe", ["terminal"]))
+
+    assert result["status"] == "error"
+    assert result["tool_calls_made"] == 0
+    assert expected_error in result["error"]
+    assert recovery_hint in result["error"]
+    assert not any("python3 script.py" in call.args[0] for call in env.execute.call_args_list)
 
 
 @unittest.skipIf(sys.platform == "win32", "UDS not available on Windows")
@@ -821,7 +851,7 @@ class TestHeadTailTruncation(unittest.TestCase):
             def execute(self, command, cwd=None, timeout=None):
                 self.commands.append((command, cwd, timeout))
                 if "command -v python3" in command:
-                    return {"output": "OK\n"}
+                    return {"output": "HERMES_PYTHON3_FOUND\n", "returncode": 0}
                 if "python3 script.py" in command:
                     return {"output": "HEAD\n" + ("x" * 80_000) + "\nTAIL\n", "returncode": 0}
                 return {"output": ""}
