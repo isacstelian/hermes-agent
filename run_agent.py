@@ -40,6 +40,7 @@ import logging
 logger = logging.getLogger(__name__)
 import os
 import re
+import sqlite3
 import sys
 import tempfile
 import time
@@ -8462,6 +8463,9 @@ class AIAgent:
                             f"this session ({int(elapsed)}s)..."
                         )
 
+                # Fallback for an unreadable expiry. Acquisition stamps the row
+                # before its write wait, so a post-acquire clock can overstate it.
+                _lease_expires_at = time.time() + _lease_ttl
                 if not _turn_db.acquire_session_turn_lease(
                     session_id,
                     _durable_holder,
@@ -8539,6 +8543,17 @@ class AIAgent:
                 durable_turn_lease = _durable_holder
                 self._active_session_turn_lease_holder = _durable_holder
                 self._active_session_turn_lease_ttl_seconds = _lease_ttl
+                read_expiry = getattr(_turn_db, "session_turn_lease_expires_at", None)
+                if callable(read_expiry):
+                    try:
+                        committed_expiry = read_expiry(session_id, _durable_holder)
+                        if isinstance(committed_expiry, (int, float)):
+                            _lease_expires_at = committed_expiry
+                    except Exception:
+                        logger.debug(
+                            "Could not read the admitted turn lease expiry",
+                            exc_info=True,
+                        )
                 if _lease_waited:
                     self._emit_status(
                         "Session is free; loading the latest transcript..."
@@ -8570,6 +8585,17 @@ class AIAgent:
                 )
 
                 def _refresh_durable_turn_lease() -> None:
+                    nonlocal _lease_expires_at
+                    from hermes_state import classify_persistence_error
+
+                    # Room for SQLite's 1s busy handler beyond the write retry
+                    # budget and for scheduling jitter before the row can be reclaimed.
+                    expiry_margin_s = 2.0
+                    refresh_error_message = (
+                        "Session turn lease could not be refreshed; "
+                        "stopping to protect the transcript."
+                    )
+
                     def _interrupt_turn(message: str) -> None:
                         nonlocal durable_turn_lease_interrupt_message
                         with durable_turn_lease_activity_lock:
@@ -8585,40 +8611,70 @@ class AIAgent:
                                 self._interrupt_requested = True
                                 self._interrupt_message = message
 
+                    def _interrupt_expiring_lease(refresh_session_id: str) -> None:
+                        logger.warning(
+                            "Session turn lease refresh ran out of time before expiry: %s",
+                            refresh_session_id,
+                        )
+                        _interrupt_turn(refresh_error_message)
+
                     while not durable_turn_lease_stop.wait(_lease_refresh_interval):
+                        refresh_session_id = getattr(self, "session_id", None) or session_id
+                        started = time.time()
+                        patience_s = _lease_expires_at - expiry_margin_s - started
+                        if patience_s <= 0:
+                            _interrupt_expiring_lease(refresh_session_id)
+                            return
+
                         try:
-                            if not _turn_db.refresh_session_turn_lease(
-                                getattr(self, "session_id", None) or session_id,
+                            refreshed = _turn_db.refresh_session_turn_lease(
+                                refresh_session_id,
                                 durable_turn_lease,
                                 ttl_seconds=_lease_ttl,
-                            ):
-                                # finally sets the stop event then releases.
-                                # A late holder-fenced miss after that join
-                                # timeout must not hard-interrupt the next turn.
-                                if durable_turn_lease_stop.is_set():
-                                    return
-                                logger.error(
-                                    "Lost session turn lease while turn is active: %s",
-                                    getattr(self, "session_id", None) or session_id,
-                                )
-                                _interrupt_turn(
-                                    "Session turn lease lost; stopping to protect "
-                                    "the transcript."
-                                )
-                                return
-                        except Exception:
+                                patience_s=patience_s,
+                            )
+                        except Exception as exc:
                             if durable_turn_lease_stop.is_set():
                                 return
+                            if (
+                                isinstance(exc, sqlite3.OperationalError)
+                                and classify_persistence_error(exc) == "locked"
+                            ):
+                                next_tick = time.time() + _lease_refresh_interval
+                                if next_tick + expiry_margin_s >= _lease_expires_at:
+                                    _interrupt_expiring_lease(refresh_session_id)
+                                    return
+                                logger.warning(
+                                    "Session turn lease refresh hit a SQLite lock; will retry: %s",
+                                    refresh_session_id,
+                                )
+                                continue
                             logger.warning(
                                 "Failed to refresh session turn lease: %s",
-                                getattr(self, "session_id", None) or session_id,
+                                refresh_session_id,
                                 exc_info=True,
                             )
-                            _interrupt_turn(
-                                "Session turn lease could not be refreshed; "
-                                "stopping to protect the transcript."
-                            )
+                            _interrupt_turn(refresh_error_message)
                             return
+
+                        if refreshed:
+                            # The store stamps expiry before its write-lock wait.
+                            _lease_expires_at = started + _lease_ttl
+                            continue
+
+                        # A late holder-fenced miss after the join timeout must
+                        # not hard-interrupt the next turn.
+                        if durable_turn_lease_stop.is_set():
+                            return
+                        logger.error(
+                            "Lost session turn lease while turn is active: %s",
+                            refresh_session_id,
+                        )
+                        _interrupt_turn(
+                            "Session turn lease lost; stopping to protect "
+                            "the transcript."
+                        )
+                        return
 
                 durable_turn_lease_thread = threading.Thread(
                     target=_refresh_durable_turn_lease,
