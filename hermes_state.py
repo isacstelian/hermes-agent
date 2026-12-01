@@ -6617,14 +6617,33 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 last_notice_at = now
             time.sleep(min(max(0.01, float(poll_interval_seconds)), remaining))
 
+    def session_turn_lease_expires_at(
+        self, session_id: str, holder: str
+    ) -> Optional[float]:
+        """Read the committed expiry of the holder's turn lease, if it exists."""
+        if not session_id or not holder:
+            return None
+        with self._read_ctx() as conn:
+            conversation_id = self._session_turn_lease_key_on_conn(conn, session_id)
+            row = conn.execute(
+                "SELECT expires_at FROM session_turn_leases "
+                "WHERE conversation_id = ? AND holder = ?",
+                (conversation_id, holder),
+            ).fetchone()
+            return float(row[0]) if row else None
+
     def refresh_session_turn_lease(
         self,
         session_id: str,
         holder: str,
         *,
         ttl_seconds: float = 300.0,
+        patience_s: Optional[float] = None,
     ) -> bool:
-        """Extend a turn lease only while ``holder`` still owns it."""
+        """Extend the holder's lease, capping write patience when requested.
+
+        The new expiry is stamped before the write-lock wait.
+        """
         if not session_id or not holder:
             return False
         expires_at = time.time() + max(0.1, float(ttl_seconds))
@@ -6638,7 +6657,9 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             )
             return cursor.rowcount > 0
 
-        return bool(self._execute_write(_do))
+        if patience_s is not None:
+            patience_s = min(patience_s, self._WRITE_PATIENCE_S)
+        return bool(self._execute_write(_do, patience_s=patience_s))
 
     def release_session_turn_lease(self, session_id: str, holder: str) -> None:
         """Release a turn lease iff ``holder`` still owns it; idempotent."""

@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from types import SimpleNamespace
 
 from agent import relay_runtime
@@ -399,6 +400,154 @@ def test_run_conversation_interrupts_when_lease_refresh_errors(monkeypatch):
     assert interrupt_calls
     assert interrupt_calls[0][1] is True
     assert "could not be refreshed" in str(interrupt_calls[0][0]).lower()
+
+
+def test_run_conversation_retries_lease_refresh_after_sqlite_lock(monkeypatch):
+    db = _DB()
+    agent = _agent_with_db(db)
+    agent._session_turn_lease_refresh_interval = 0.01
+    refresh_done_or_interrupted = threading.Event()
+    refresh_attempts = []
+    interrupts = []
+
+    def track_interrupt(message=None, hard_cancel=False):
+        interrupts.append((message, hard_cancel))
+        refresh_done_or_interrupted.set()
+
+    def refresh_once_locked(session_id, holder, **kwargs):
+        refresh_attempts.append(holder)
+        if len(refresh_attempts) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        refresh_done_or_interrupted.set()
+        return True
+
+    agent.interrupt = track_interrupt
+    db.refresh_session_turn_lease = refresh_once_locked
+
+    def fake_run(_agent, _message, _system, history, *_args, **_kwargs):
+        assert refresh_done_or_interrupted.wait(timeout=5.0)
+        return {"final_response": "ok", "messages": history, "completed": True}
+
+    monkeypatch.setattr("agent.conversation_loop.run_conversation", fake_run)
+    result = AIAgent.run_conversation(agent, "new message")
+
+    assert interrupts == []
+    assert len(refresh_attempts) >= 2
+    assert result["completed"] is True
+
+
+def test_run_conversation_interrupts_when_sqlite_lock_outlasts_lease(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "state.db"
+    with closing(SessionDB(path)) as db, closing(sqlite3.connect(path)) as blocker:
+        db.create_session("shared", source="test")
+        agent = _agent_with_db(db, session_id="shared")
+        agent._session_turn_lease_refresh_interval = 0.01
+        interrupted = threading.Event()
+        interrupts = []
+        committed_expiry = None
+        write_started = None
+
+        def wall_time():
+            if committed_expiry is None:
+                return time.time()
+            elapsed = 0.0 if write_started is None else time.monotonic() - write_started
+            return committed_expiry - 3.0 + elapsed
+
+        monkeypatch.setattr(
+            "run_agent.time", SimpleNamespace(time=wall_time, monotonic=time.monotonic)
+        )
+
+        acquire = db.acquire_session_turn_lease
+        refresh = db.refresh_session_turn_lease
+
+        def acquire_then_lock(session_id, holder, **kwargs):
+            nonlocal committed_expiry
+            acquired = acquire(session_id, holder, **kwargs)
+            assert acquired
+            (committed_expiry,) = blocker.execute(
+                "SELECT expires_at FROM session_turn_leases WHERE holder = ?", (holder,)
+            ).fetchone()
+            blocker.execute("BEGIN IMMEDIATE")
+            return acquired
+
+        def refresh_while_locked(session_id, holder, **kwargs):
+            nonlocal write_started
+            write_started = time.monotonic()
+            return refresh(session_id, holder, **kwargs)
+
+        def track_interrupt(message=None, hard_cancel=False):
+            interrupts.append((wall_time(), message, hard_cancel))
+            interrupted.set()
+
+        db.acquire_session_turn_lease = acquire_then_lock
+        db.refresh_session_turn_lease = refresh_while_locked
+        agent.interrupt = track_interrupt
+
+        def fake_run(_agent, _message, _system, history, *_args, **_kwargs):
+            try:
+                assert interrupted.wait(timeout=5.0), "refresh waited past lease expiry"
+            finally:
+                blocker.rollback()
+            return {"messages": history, "completed": False, "interrupted": True}
+
+        monkeypatch.setattr("agent.conversation_loop.run_conversation", fake_run)
+        result = AIAgent.run_conversation(agent, "new message")
+
+        assert write_started is not None
+        assert result["interrupted"] is True
+        [(interrupted_at, message, hard_cancel)] = interrupts
+        assert interrupted_at < committed_expiry
+        assert message == (
+            "Session turn lease could not be refreshed; stopping to protect the transcript."
+        )
+        assert hard_cancel is True
+
+
+def test_late_sqlite_lock_from_stopped_refresher_does_not_interrupt_next_turn(
+    monkeypatch,
+):
+    db = _DB()
+    agent = _agent_with_db(db)
+    agent._session_turn_lease_refresh_interval = 0.01
+    refresh_started = threading.Event()
+    unblock_refresh = threading.Event()
+    interrupts = []
+    old_refresher = None
+
+    def refresh(session_id, holder, **kwargs):
+        nonlocal old_refresher
+        if holder == db.events[0][2]:
+            old_refresher = threading.current_thread()
+            refresh_started.set()
+            unblock_refresh.wait(timeout=5.0)
+            raise sqlite3.OperationalError("database is locked")
+        return True
+
+    agent.interrupt = lambda message=None, hard_cancel=False: interrupts.append(message)
+    db.refresh_session_turn_lease = refresh
+
+    def fake_run(_agent, message, _system, history, *_args, **_kwargs):
+        if message == "first":
+            assert refresh_started.wait(timeout=5.0)
+        else:
+            assert old_refresher.is_alive()
+            unblock_refresh.set()
+            old_refresher.join(timeout=5.0)
+            assert not old_refresher.is_alive()
+        return {"final_response": "ok", "messages": history, "completed": True}
+
+    monkeypatch.setattr("agent.conversation_loop.run_conversation", fake_run)
+    try:
+        assert AIAgent.run_conversation(agent, "first")["completed"] is True
+        assert AIAgent.run_conversation(agent, "second")["completed"] is True
+    finally:
+        unblock_refresh.set()
+        if old_refresher is not None:
+            old_refresher.join(timeout=5.0)
+
+    assert interrupts == []
 
 
 def test_refresh_error_after_loop_completion_does_not_poison_next_turn(monkeypatch):
