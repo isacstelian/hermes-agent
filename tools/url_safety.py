@@ -31,6 +31,9 @@ import os
 import socket
 import asyncio
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Optional
 from urllib.parse import parse_qsl, quote, unquote, urljoin, urlparse, urlsplit, urlunsplit
 
@@ -412,6 +415,21 @@ def _allows_private_ip_resolution(hostname: str, scheme: str) -> bool:
     return scheme == "https" and hostname in _TRUSTED_PRIVATE_IP_HOSTS
 
 
+_dns_failures: ContextVar[list[str] | None] = ContextVar("_dns_failures", default=None)
+
+
+@contextmanager
+def capture_dns_failures() -> Iterator[list[str]]:
+    """Collect hostname lookup failures from the enclosed URL check."""
+    # asyncio.to_thread copies the context, so both sides see the same list.
+    failures: list[str] = []
+    token = _dns_failures.set(failures)
+    try:
+        yield failures
+    finally:
+        _dns_failures.reset(token)
+
+
 def is_safe_url(url: str) -> bool:
     """Return True if the URL target is not a private/internal address.
 
@@ -471,6 +489,10 @@ def is_safe_url(url: str) -> bool:
                 )
                 return True
             logger.warning("Blocked request — DNS resolution failed for: %s", hostname)
+            if not _is_literal_ip:
+                failures = _dns_failures.get()
+                if failures is not None:
+                    failures.append(hostname)
             return False
 
         for family, _, _, _, sockaddr in addr_info:
