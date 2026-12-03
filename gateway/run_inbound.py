@@ -191,7 +191,8 @@ class GatewayInboundMixin(
             _slack_adapter = None
             with suppress(Exception):
                 _slack_adapter = self._intake_adapter_for(source)
-        if not getattr(event, "internal", False) and not self._telegram_bot_origin_allowed(event):
+        from gateway.session_ingress import executing_admission
+        if not is_internal and not executing_admission.get() and not self._telegram_bot_origin_allowed(event):
             return None
 
         if (
@@ -205,7 +206,6 @@ class GatewayInboundMixin(
 
         # An admission the authority is executing is already ordered by its durable FIFO; parking it
         # here would settle the row with no turn and replay the input outside it (GW-2).
-        from gateway.session_ingress import executing_admission
         if (
             getattr(self, "_startup_restore_in_progress", False)
             and not is_internal

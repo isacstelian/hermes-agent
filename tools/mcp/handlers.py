@@ -390,8 +390,7 @@ class _ToolResponse(str):
 
 
 def _record_call_outcome(server_name: str, result) -> Any:
-    """Breaker bookkeeping: an error payload from the tool itself still counts as a strike (#10447),
-    flagged as an application error so the open-breaker message stays truthful."""
+    """Count local/transport failures; a server's application refusal proves it is reachable."""
     if isinstance(result, _RefusedRetry):
         return result
     if _result_is_error(result) and not isinstance(result, _ToolResponse):
@@ -423,7 +422,7 @@ def _lookup_reconnectable_server(server_name: str, require_loop: bool = False):
 
 def _retry_once(server_name: str, retry_call, op_description: str, what: str):
     """Re-run ``retry_call`` after a recovery step. Returns the result when the RPC completed
-    (an application error is still the tool's real answer, and still a breaker strike per #10447);
+    (an application refusal is still the tool's real answer and resets the transport streak);
     None when the retry raised (caller falls through)."""
     try:
         result = retry_call()

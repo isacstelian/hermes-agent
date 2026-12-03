@@ -895,7 +895,8 @@ async def test_migration_persistence_failure_revokes_old_without_activating_new(
 
 
 @pytest.mark.asyncio
-async def test_reconciled_group_runs_through_durable_native_admission(tmp_path, monkeypatch):
+@pytest.mark.parametrize("sender_is_bot", [False, True], ids=["human", "authorized-bot"])
+async def test_reconciled_group_runs_through_durable_native_admission(tmp_path, monkeypatch, sender_is_bot):
     from gateway.config import GatewayConfig
     from gateway.platforms.base import SendResult
     from gateway.run import GatewayRunner
@@ -906,7 +907,8 @@ async def test_reconciled_group_runs_through_durable_native_admission(tmp_path, 
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
-    adapter = _adapter(trusted=[111])
+    adapter = _adapter(trusted=[111], extra={"allow_bots": "all"})
+    adapter._current_bot_username = lambda: "magicbot"
     adapter._write_update_receipt = Mock()
     await adapter._trusted_groups._handle_my_chat_member(_membership_update(), None)
     runner.adapters = {Platform.TELEGRAM: adapter}
@@ -928,6 +930,7 @@ async def test_reconciled_group_runs_through_durable_native_admission(tmp_path, 
     try:
         from datetime import datetime, timezone
         message = _message()
+        message.from_user.is_bot = sender_is_bot
         message.date = datetime(2026, 12, 1, tzinfo=timezone.utc)
         adapter._enqueue_text_event(adapter._build_message_event(message, MessageType.TEXT))
         await async_wait_until(lambda: bool(sent) and not adapter._background_tasks, timeout=20,
