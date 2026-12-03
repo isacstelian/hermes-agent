@@ -7,6 +7,7 @@ atomic publication).  Environment backends own only the byte transport.
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import posixpath
 import shlex
@@ -16,6 +17,9 @@ import uuid
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Iterable, Protocol
+
+
+logger = logging.getLogger(__name__)
 
 
 class ArtifactTransferError(RuntimeError):
@@ -196,7 +200,7 @@ class ArtifactBridge:
             if destination_fd >= 0:
                 os.close(destination_fd)
             if not completed:
-                snapshot.unlink(missing_ok=True)
+                self._cleanup_local(snapshot)
 
     def _guard_host_destination(self, path: Path) -> Path:
         try:
@@ -376,18 +380,9 @@ class ArtifactBridge:
                     f"could not pull container artifact {container_path!r}: {exc}"
                 ) from exc
             finally:
-                try:
-                    temp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                self._cleanup_local(temp_path)
         finally:
-            try:
-                self._environment.execute(
-                    f"rm -f -- {shlex.quote(source_snapshot)}",
-                    rewrite_compound_background=False,
-                )
-            except Exception:
-                pass
+            self._cleanup_remote(f"rm -f -- {shlex.quote(source_snapshot)}")
 
     def push(self, host_path: str | Path, container_path: str) -> None:
         with self._artifact_session():
@@ -441,14 +436,80 @@ class ArtifactBridge:
                 f"could not push host artifact {host_path!s}: {exc}"
             ) from exc
         finally:
-            source_snapshot.unlink(missing_ok=True)
-            try:
-                self._environment.execute(
-                    f"rm -f -- {shlex.quote(temp_path)}",
-                    rewrite_compound_background=False,
+            self._cleanup_local(source_snapshot)
+            self._cleanup_remote(f"rm -f -- {shlex.quote(temp_path)}")
+
+    def _archive_member(self, archive, source: Path, source_root: Path):
+        """Hash and archive one securely opened regular file."""
+        source = self._guard_host_source(source)
+        relative = source.relative_to(source_root).as_posix()
+        if any(ord(char) < 32 for char in relative):
+            raise ArtifactSecurityError(
+                "host artifact tree paths cannot contain control characters"
+            )
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(source, flags)
+        try:
+            opened = os.fstat(descriptor)
+            current = os.lstat(source)
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or not stat.S_ISREG(current.st_mode)
+                or (opened.st_dev, opened.st_ino)
+                != (current.st_dev, current.st_ino)
+            ):
+                raise ArtifactSecurityError(
+                    f"host artifact changed after validation: {source!s}"
                 )
-            except Exception:
-                pass
+            digest = hashlib.sha256()
+            with os.fdopen(descriptor, "rb", closefd=False) as payload:
+                for chunk in iter(
+                    lambda: payload.read(1024 * 1024), b""
+                ):
+                    digest.update(chunk)
+                payload.seek(0)
+                member = tarfile.TarInfo(relative)
+                member.size = opened.st_size
+                member.mode = opened.st_mode & 0o777
+                member.mtime = int(opened.st_mtime)
+                archive.addfile(member, payload)
+            metadata = (
+                opened.st_size,
+                digest.hexdigest(),
+            )
+        finally:
+            os.close(descriptor)
+        return relative, metadata
+
+    def _archive_tree(self, source_root: Path, archive_path: Path):
+        expected = {}
+        with tarfile.open(archive_path, mode="w") as archive:
+            for root, dirnames, filenames in os.walk(source_root):
+                root_path = Path(root)
+                for name in [*dirnames, *filenames]:
+                    if (root_path / name).is_symlink():
+                        raise ArtifactSecurityError(
+                            f"host artifact tree contains a symlink: {root_path / name!s}"
+                        )
+                for filename in filenames:
+                    relative, metadata = self._archive_member(archive, root_path / filename, source_root)
+                    expected[relative] = metadata
+        return expected
+
+    @staticmethod
+    def _cleanup_local(path: Path) -> None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("Could not remove local artifact staging file", exc_info=True)
+
+    def _cleanup_remote(self, command: str) -> None:
+        try:
+            result = self._environment.execute(command, rewrite_compound_background=False)
+            if int(result.get("returncode") or 0) != 0:
+                logger.warning("Could not remove remote artifact staging path")
+        except Exception:
+            logger.warning("Could not remove remote artifact staging path", exc_info=True)
 
     def push_tree(self, host_dir: str | Path, container_dir: str) -> None:
         with self._artifact_session():
@@ -484,61 +545,11 @@ class ArtifactBridge:
         had_previous = False
 
         try:
-            with tarfile.open(archive_path, mode="w") as archive:
-                for root, dirnames, filenames in os.walk(source_root):
-                    root_path = Path(root)
-                    for dirname in dirnames:
-                        if (root_path / dirname).is_symlink():
-                            raise ArtifactSecurityError(
-                                f"host artifact tree contains a symlink: "
-                                f"{root_path / dirname!s}"
-                            )
-                    for filename in filenames:
-                        source = root_path / filename
-                        if source.is_symlink():
-                            raise ArtifactSecurityError(
-                                f"host artifact tree contains a symlink: {source!s}"
-                            )
-                        source = self._guard_host_source(source)
-                        relative = source.relative_to(source_root).as_posix()
-                        if any(ord(char) < 32 for char in relative):
-                            raise ArtifactSecurityError(
-                                "host artifact tree paths cannot contain control characters"
-                            )
-                        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                        descriptor = os.open(source, flags)
-                        try:
-                            opened = os.fstat(descriptor)
-                            current = os.lstat(source)
-                            if (
-                                not stat.S_ISREG(opened.st_mode)
-                                or not stat.S_ISREG(current.st_mode)
-                                or (opened.st_dev, opened.st_ino)
-                                != (current.st_dev, current.st_ino)
-                            ):
-                                raise ArtifactSecurityError(
-                                    f"host artifact changed after validation: {source!s}"
-                                )
-                            digest = hashlib.sha256()
-                            with os.fdopen(descriptor, "rb", closefd=False) as payload:
-                                for chunk in iter(
-                                    lambda: payload.read(1024 * 1024), b""
-                                ):
-                                    digest.update(chunk)
-                                payload.seek(0)
-                                member = tarfile.TarInfo(relative)
-                                member.size = opened.st_size
-                                member.mode = opened.st_mode & 0o777
-                                member.mtime = int(opened.st_mtime)
-                                archive.addfile(member, payload)
-                            metadata = (
-                                opened.st_size,
-                                digest.hexdigest(),
-                            )
-                            expected_relative[relative] = metadata
-                            expected[posixpath.join(destination, relative)] = metadata
-                        finally:
-                            os.close(descriptor)
+            expected_relative = self._archive_tree(source_root, archive_path)
+            expected = {
+                posixpath.join(destination, relative): metadata
+                for relative, metadata in expected_relative.items()
+            }
 
             created = self._environment.execute(
                 f"mkdir -m 700 -- {shlex.quote(staging)}",
@@ -575,7 +586,7 @@ class ArtifactBridge:
                     f"artifact tree verification failed after publishing {container_dir!r}"
                 )
             verified_live = True
-        except ArtifactTransferError as exc:
+        except ArtifactTransferError:
             if published_live and not verified_live:
                 try:
                     safe_to_cleanup_staging = False
@@ -614,12 +625,6 @@ class ArtifactBridge:
                 f"could not push host artifact tree {host_dir!s}: {exc}"
             ) from exc
         finally:
-            archive_path.unlink(missing_ok=True)
+            self._cleanup_local(archive_path)
             if safe_to_cleanup_staging:
-                try:
-                    self._environment.execute(
-                        f"rm -rf -- {shlex.quote(staging)}",
-                        rewrite_compound_background=False,
-                    )
-                except Exception:
-                    pass
+                self._cleanup_remote(f"rm -rf -- {shlex.quote(staging)}")

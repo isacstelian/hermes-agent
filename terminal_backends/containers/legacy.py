@@ -77,38 +77,7 @@ class DockerMigration:
             )
             return
 
-        owned_containers: list[tuple[str, str, str, bool]] = []
-        for line in result.stdout.splitlines():
-            parts = line.split("\t")
-            if len(parts) != 5:
-                raise RuntimeError(
-                    "could not verify a matching Docker container's identity"
-                )
-            (
-                container_id,
-                actual_mounts,
-                actual_egress,
-                actual_task_key,
-                actual_profile_key,
-            ) = parts
-            missing_labels = {"", "<no value>"}
-            task_key_missing = actual_task_key in missing_labels
-            profile_key_missing = actual_profile_key in missing_labels
-            if task_key_missing != profile_key_missing:
-                raise RuntimeError(
-                    "found a Hermes Docker container with incomplete identity labels "
-                    f"({container_id[:12]}); refusing to replace or race it"
-                )
-            legacy_identity = task_key_missing and profile_key_missing
-            if not legacy_identity and (
-                actual_task_key != task_key or actual_profile_key != profile_key
-            ):
-                # Sanitized legacy labels can collide. Never remove a container
-                # whose exact identity labels belong to another task/profile.
-                continue
-            owned_containers.append(
-                (container_id, actual_mounts, actual_egress, legacy_identity)
-            )
+        owned_containers = self._owned_rows(result.stdout, task_key, profile_key)
 
         legacy_containers = [item for item in owned_containers if item[3]]
         if legacy_containers:
@@ -242,6 +211,43 @@ class DockerMigration:
             )
 
 
+    @staticmethod
+    def _owned_rows(output, task_key, profile_key):
+        owned_containers: list[tuple[str, str, str, bool]] = []
+        for line in output.splitlines():
+            parts = line.split("\t")
+            if len(parts) != 5:
+                raise RuntimeError(
+                    "could not verify a matching Docker container's identity"
+                )
+            (
+                container_id,
+                actual_mounts,
+                actual_egress,
+                actual_task_key,
+                actual_profile_key,
+            ) = parts
+            missing_labels = {"", "<no value>"}
+            task_key_missing = actual_task_key in missing_labels
+            profile_key_missing = actual_profile_key in missing_labels
+            if task_key_missing != profile_key_missing:
+                raise RuntimeError(
+                    "found a Hermes Docker container with incomplete identity labels "
+                    f"({container_id[:12]}); refusing to replace or race it"
+                )
+            legacy_identity = task_key_missing and profile_key_missing
+            if not legacy_identity and (
+                actual_task_key != task_key or actual_profile_key != profile_key
+            ):
+                # Sanitized legacy labels can collide. Never remove a container
+                # whose exact identity labels belong to another task/profile.
+                continue
+            owned_containers.append(
+                (container_id, actual_mounts, actual_egress, legacy_identity)
+            )
+
+        return owned_containers
+
     def _inspect_value(self, container_id, expression):
         result = subprocess.run(
             [self.environment._docker_exe, "inspect", "--format", expression, container_id],
@@ -276,7 +282,7 @@ class DockerMigration:
         lock_dir = get_sandbox_dir() / "docker" / ".locks"
         lock_dir.mkdir(parents=True, exist_ok=True)
         lock_key = hashlib.sha256(
-            f"{task_label}\0{profile_label}".encode("utf-8")
+            f"{task_label}\0{profile_label}".encode()
         ).hexdigest()
         with open(
             lock_dir / f"{lock_key}.lock", "a+", encoding="utf-8"

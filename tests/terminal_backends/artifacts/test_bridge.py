@@ -332,7 +332,7 @@ def test_push_tree_final_hash_mismatch_rolls_back_previous_tree(tmp_path):
 def test_push_tree_interruption_after_atomic_exchange_keeps_complete_trees(tmp_path):
     class InterruptedEnvironment(_FakeEnvironment):
         def publish_directory_atomic(self, source, destination):
-            result = super().publish_directory_atomic(source, destination)
+            super().publish_directory_atomic(source, destination)
             raise ArtifactTransferError("interrupted after atomic exchange")
 
     old_path = "/workspace/skills/existing.bin"
