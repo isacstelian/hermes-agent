@@ -1025,6 +1025,13 @@ def build_environment_hints() -> str:
     backend = (_tenv_read("TERMINAL_ENV") or "local").strip().lower()
     is_remote_backend = backend in _REMOTE_TERMINAL_BACKENDS or _plugin_backend_is_remote(backend)
     hints = [_remote_backend_hint(backend)] if is_remote_backend else _local_host_hints()
+    if is_remote_backend:
+        hints.append(
+            f"File delivery from this backend: a MEDIA:/absolute/path directive refers to a file "
+            f"inside the {backend} environment. It is fetched out of the backend automatically "
+            "before being sent to the user (subject to a size cap), so you can deliver files "
+            "you created there without copying them anywhere first."
+        )
     # A host-placed Bot Screen is only reachable from a local backend (a sandboxed terminal cannot
     # open windows on the gateway host), and a sandbox-placed one is the sandbox probe's business.
     if not is_remote_backend:

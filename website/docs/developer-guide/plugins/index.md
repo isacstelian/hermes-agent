@@ -3239,3 +3239,16 @@ def handler(args, **kwargs):
 # Good — model knows exactly when and how
 "description": "Evaluate a mathematical expression. Use for arithmetic, trig, logarithms. Supports: +, -, *, /, **, sqrt, sin, cos, log, pi, e."
 ```
+
+
+### Magic routine feedback hooks
+
+A manifest may declare `requires_hooks = ["gateway_message_delivered", "telegram_callback_query"]`.
+The loader skips the plugin before import when any required hook is unsupported.
+`ctx.supports_hook(name)` reports support without registering a callback.
+
+`gateway_message_before_send` receives the Telegram destination, text and optional metadata before
+sending; its returned `reply_markup` adds an inline keyboard. `gateway_message_delivered` observes
+confirmed live Telegram sends and cron deliveries, with message and execution identifiers.
+`telegram_callback_query` receives callback data and destination identifiers, and can return
+`handled`, `answer_text` and `show_alert`. Hooks use the normal plugin registry and profile scope.
