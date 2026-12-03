@@ -57,7 +57,8 @@ git cherry-pick \
   f0091b808581c471b2d61be44fa9a147a022c910 \
   8b1b9b04b6e528fefdf7ac690c746d06044618b3 \
   8f8433468239bb8b84402241af765c251c538d1a \
-  054addf9da509f52379b5254eb52b4f4c845e4b2
+  054addf9da509f52379b5254eb52b4f4c845e4b2 \
+  d4d18277fa5455d1fac907143476088b51fcdd53
 git show magic/release-0.23.6:MAGIC-PATCHES.md > MAGIC-PATCHES.md
 mkdir -p scripts/magic
 git show magic/release-0.23.6:scripts/magic/guard-tests.txt > scripts/magic/guard-tests.txt
