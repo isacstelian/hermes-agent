@@ -1829,6 +1829,10 @@ def _deliver_result(
     running) the live adapter is tried first (E2EE rooms can't use the standalone HTTP path), then
     standalone fallback. ``for_failure=True`` routes failure-category notices through the job's
     ``failure_deliver`` override when present (NS-788). Returns None on success, else an error."""
+    if for_failure:
+        from cron.weekly import alert_command, dispatch_failure, weekly_policy
+        if command := alert_command(weekly_policy(job, _sched.load_config())):
+            return dispatch_failure(command, job["id"], job.get("execution_id", ""))
     job.pop("_bot_chat_delivery_receipts", None)
     job.pop("_notification_all_targets_suppressed", None)
     skipped: list = []

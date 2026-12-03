@@ -498,6 +498,10 @@ def _run_job_script(
         # env itself — no raw copy at the spawn site (test_subprocess_env_guard).
         env = build_subprocess_env(strip_launch_profile=True)
         env.update(env_overlay)
+        from cron.weekly import weekly_policy
+        from hermes_cli.fallback_config import WEEKLY_SCRIPT_ENV
+        if weekly_policy(job, _sched.load_config()):
+            env[WEEKLY_SCRIPT_ENV] = "1"
         # Subprocess cwd only (default: scripts-dir parent). NEVER os.chdir() the process.
         # Use the job's workdir as the subprocess cwd when configured, otherwise default to the scripts-dir
         # parent (back-compat). NEVER mutate the Python process cwd — that would leak into concurrent

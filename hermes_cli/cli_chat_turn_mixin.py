@@ -200,8 +200,8 @@ class CLIChatTurnMixin:
         try:
             from gateway.run import GatewayRunner
             from hermes_cli.config_effective import load_user_config_effective
-            from hermes_cli.fallback_config import get_fallback_chain
-            self._fallback_model = get_fallback_chain(load_user_config_effective(fail_closed=True))
+            from hermes_cli.fallback_config import cli_fallback_chain
+            self._fallback_model = cli_fallback_chain(load_user_config_effective(fail_closed=True))
         except Exception as e:
             logger.debug("fallback chain sync skipped (keeping current chain): %s", e)
             return

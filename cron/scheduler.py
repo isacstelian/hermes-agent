@@ -106,6 +106,10 @@ def _job_fallback_chain(job: dict, cfg: Any) -> Optional[list]:
     provider and usually a different model, which is exactly what the pin ruled out. Same-provider
     credential-pool rotation is not the chain and still applies. Unpinned jobs inherit the chain.
     """
+    from cron.weekly import weekly_policy
+    from hermes_cli.fallback_config import weekly_fallback_chain
+    if policy := weekly_policy(job, cfg):
+        return weekly_fallback_chain(cfg, policy)
     return scoped_fallback_chain(
         get_fallback_chain(cfg), None, pinned=_job_route_pinned(job), owner="cron job")
 
@@ -2939,6 +2943,11 @@ def _save_compose_deliver(
     """Save output, compose the notice and deliver it (both side effects run under the fire-claim
     fence; a lost claim raises ``_FireClaimLostDuringSideEffect`` for the caller)."""
     job = d.job
+    from cron.weekly import alert_command, dispatch_failure, weekly_policy
+    failure_command = alert_command(weekly_policy(job, load_config()))
+    if d.success and failure_command and not final_response.strip():
+        d.success = False
+        d.error = "Agent completed but produced empty response (model error, timeout, or misconfiguration)"
     with fence.side_effect_fence() as owns_output:
         if not owns_output:
             raise _FireClaimLostDuringSideEffect
@@ -2988,6 +2997,14 @@ def _save_compose_deliver(
         d.should_deliver = False
         logger.warning("Job '%s': skipping delivery after fire claim ownership loss", job["id"])
 
+    if not d.success and failure_command:
+        with fence.side_effect_fence() as owns_delivery:
+            if not owns_delivery:
+                raise _FireClaimLostDuringSideEffect
+            d.delivery_attempted = True
+            d.delivery_error = dispatch_failure(failure_command, job["id"], job.get("execution_id", ""))
+        d.should_deliver = False
+        return
     if not d.should_deliver:
         return
     d.unresolved_origin = _origin_unresolved(job, for_failure=not d.success)

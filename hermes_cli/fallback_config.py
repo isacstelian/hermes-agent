@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -178,3 +179,24 @@ def scoped_fallback_chain(
         logger.warning("%s fallback_providers has no usable routes; using the %s default",
                        owner, "pinned" if pinned else "inherited")
     return normalized or default
+
+
+WEEKLY_SCRIPT_ENV = "_HERMES_WEEKLY_CRON_CHAT"
+
+def get_weekly_provider_policy(config: dict) -> dict:
+    cron_config = config.get("cron") or {}
+    policy = cron_config.get("weekly_provider_failover") if isinstance(cron_config, dict) else None
+    return policy if isinstance(policy, dict) else {}
+
+
+def weekly_fallback_chain(config: dict, policy: dict) -> list[dict]:
+    if "providers" in policy:
+        return get_fallback_chain({"fallback_providers": policy["providers"]})
+    return get_fallback_chain(config)
+
+
+def cli_fallback_chain(config: dict) -> list[dict]:
+    # Set by the scheduler on the selected script's child process only.
+    policy = get_weekly_provider_policy(config) if os.environ.get(WEEKLY_SCRIPT_ENV) == "1" else {}
+    return weekly_fallback_chain(config, policy)
+
