@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import inspect
 from typing import TYPE_CHECKING
-from gateway.artifacts.delivery import task_scope, task_id_for_event, format_drop_notice
+from gateway.artifacts.delivery import event_task_scope, format_drop_notice
 from gateway.platforms.docker_media_paths import hand_back_unreadable_media
 
 if TYPE_CHECKING:
@@ -24,7 +24,7 @@ async def extract_response_content(self, response: str, event: MessageEvent, ses
     pre_extract = response
     # The handler's routed profile scope is gone by now; Docker MEDIA translation and the
     # bare-path validator infer the sandbox from the ACTIVE profile (#109024).
-    with self._media_delivery_scope(event.source), task_scope(task_id_for_event(self, event, session_key)):
+    with self._media_delivery_scope(event.source), event_task_scope(self, event, session_key):
         media_files, response = self.extract_media(response)
         dropped = []
         filter_paths = self.filter_media_delivery_paths

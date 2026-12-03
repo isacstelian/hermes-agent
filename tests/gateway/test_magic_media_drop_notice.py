@@ -91,7 +91,7 @@ async def test_undeliverable_media_appends_notice_to_the_reply(tmp_path):
     content = adapter.sent[0]["content"]
     assert "Raportul e gata." in content
     assert "raport_iulie_2026.xlsx" in content
-    assert "Couldn't deliver" in content
+    assert "Nu am putut trimite" in content
     # The directory half is host filesystem layout — it must not be echoed.
     assert "sandbox-home" not in content
     assert str(tmp_path) not in content
@@ -107,7 +107,7 @@ async def test_attachment_only_response_still_reports_the_failure(tmp_path):
     await _deliver(adapter, f"MEDIA:{ghost}")
 
     assert len(adapter.sent) == 1, adapter.sent
-    assert "Couldn't deliver" in adapter.sent[0]["content"]
+    assert "Nu am putut trimite" in adapter.sent[0]["content"]
     assert "raport.xlsx" in adapter.sent[0]["content"]
 
 
@@ -121,7 +121,7 @@ async def test_successful_delivery_adds_no_notice(tmp_path):
     await _deliver(adapter, f"Uite raportul.\nMEDIA:{real}")
 
     assert adapter.documents == [str(real.resolve())], adapter.documents
-    assert all("Couldn't deliver" not in s["content"] for s in adapter.sent), adapter.sent
+    assert all("Nu am putut trimite" not in s["content"] for s in adapter.sent), adapter.sent
 
 
 @pytest.mark.asyncio
@@ -147,7 +147,7 @@ async def test_failed_non_streaming_image_batch_gets_user_visible_notice(
 
     adapter.send_multiple_images.assert_awaited_once()
     assert len(adapter.sent) == 1, adapter.sent
-    assert "Couldn't deliver the image attachment" in adapter.sent[0]["content"]
+    assert "Nu am putut trimite poza atașată" in adapter.sent[0]["content"]
 
 
 def _fake_runner():
@@ -185,7 +185,7 @@ async def test_post_stream_drop_is_sent_as_its_own_message(tmp_path):
     adapter.send.assert_awaited_once()
     content = adapter.send.await_args.kwargs["content"]
     assert "raport_iulie_2026.xlsx" in content
-    assert "Couldn't deliver" in content
+    assert "Nu am putut trimite" in content
     assert "sandbox-home" not in content
     adapter.send_document.assert_not_awaited()
 
@@ -215,7 +215,7 @@ async def test_post_stream_failed_file_upload_gets_notice(tmp_path, extension):
     attachment.write_bytes(b"attachment")
     await GatewayRunner._deliver_media_from_response(
         _fake_runner(), f"MEDIA:{attachment}", _event(), adapter, thread_metadata={})
-    assert any("Couldn't deliver" in call.kwargs["content"] for call in adapter.send.await_args_list)
+    assert any("Nu am putut trimite" in call.kwargs["content"] for call in adapter.send.await_args_list)
 
 
 @pytest.mark.asyncio
@@ -225,7 +225,7 @@ async def test_partially_failed_album_gets_notice():
     adapter.send_multiple_images = AsyncMock(return_value=SendResult(
         success=True, message_id="first", raw_response={"failed": [(1, "upload rejected")]}))
     await _deliver(adapter, "![one](https://example.com/one.png) ![two](https://example.com/two.png)")
-    assert any("Couldn't deliver the image attachment" in sent["content"] for sent in adapter.sent)
+    assert any("Nu am putut trimite poza atașată" in sent["content"] for sent in adapter.sent)
 
 
 @pytest.mark.asyncio

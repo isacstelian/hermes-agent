@@ -270,7 +270,7 @@ class TestRunBackgroundTask:
 
         adapter.send_document.assert_awaited_once()
         notices = [call.kwargs.get("content", "") for call in adapter.send.await_args_list]
-        assert any("Couldn't deliver" in content for content in notices)
+        assert any("Nu am putut trimite" in content for content in notices)
         assert any("Audit.pdf" in content for content in notices)
 
 

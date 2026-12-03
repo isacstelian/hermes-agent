@@ -1092,7 +1092,8 @@ def _validated_delivery_path(raw_path, session_key: str, label: str,
         if dropped is not None:
             dropped.append({"path": raw, "reason": reason,
                             "detail": detail or ("denied by the delivery policy" if exists else "not found on this host")})
-        logger.warning("Skipping %s (%s): %s", label, reason, _log_safe_path(raw))
+        logger.warning("Skipping %s (%s): %s — %s", label, reason, _log_safe_path(raw),
+                       detail or ("denied by the delivery policy" if exists else "not found on this host"))
     return safe_path
 
 

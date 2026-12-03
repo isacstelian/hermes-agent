@@ -37,7 +37,10 @@ class DeliveryLease:
         self.adapter, self.event, self.session_key = adapter, event, session_key
         self.lease = None
         self.task_id = ""
-        self.rebind(task_id_for_event(adapter, event, session_key))
+        from gateway.media_fetch import _backend_name
+        with adapter._media_delivery_scope(event.source):
+            if _backend_name() != "local":
+                self.rebind(task_id_for_event(adapter, event, session_key))
 
     def rebind(self, task_id):
         if task_id == self.task_id:
@@ -62,9 +65,14 @@ def format_drop_notice(dropped):
         name = row["path"].replace("\\", "/").rsplit("/", 1)[-1]
         detail = row.get("detail") or row["reason"]
         detail = detail.replace(row["path"], name)
-        lines.append(f"⚠️ Couldn't deliver the file attachment ({name}): {detail}.")
+        detail = {
+            "denied by the delivery policy": "accesul la fișier nu este permis",
+            "not found on this host": "fișierul nu mai este disponibil",
+            "upload failed": "încărcarea nu a reușit",
+        }.get(detail, detail)
+        lines.append(f"Nu am putut trimite fișierul „{name}”: {detail}.")
     if len(dropped) > 5:
-        lines.append(f"⚠️ …and {len(dropped) - 5} more attachment(s) not delivered.")
+        lines.append(f"Nici alte {len(dropped) - 5} fișiere nu au fost trimise.")
     return "\n".join(lines)
 
 
@@ -80,7 +88,7 @@ def batch_failed(result):
 
 
 async def notify_batch_failure(adapter, chat_id, metadata):
-    content = "⚠️ Couldn't deliver the image attachment."
+    content = "Nu am putut trimite poza atașată. Îmi poți cere să încerc din nou."
     await adapter.send(chat_id=chat_id, content=content, metadata=metadata)
 
 
@@ -101,3 +109,11 @@ async def stage_background_prompt(prompt, media_urls, task_id, stager):
             names = ", ".join(name for name, _ in failures[:3])
             prompt = f"[Attachment staging failed for {names}; those files are unavailable.]\n\n" + prompt
     return prompt
+
+
+@contextmanager
+def event_task_scope(adapter, event, session_key):
+    from gateway.media_fetch import _backend_name
+    task_id = task_id_for_event(adapter, event, session_key) if _backend_name() != "local" else ""
+    with task_scope(task_id):
+        yield
