@@ -1666,6 +1666,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         next_display_kind = display_kind_for_event(pending_event)
         next_reply_expected = pending_event.reply_expected if pending_event is not None else None
         # See #60671.
+        from gateway.session_context import set_current_message_context
+        set_current_message_context(
+            self._reply_anchor_for_event(pending_event) if pending_event is not None else "",
+            getattr(pending_event, "media_urls", None), getattr(pending_event, "media_types", None))
         if pending_event is not None:
             next_source = getattr(pending_event, "source", None) or source
             if self._is_goal_continuation_event(pending_event) and not self._goal_still_active_for_session(session_id):

@@ -385,12 +385,16 @@ def _result_is_error(result) -> bool:
         return False
 
 
+class _ToolResponse(str):
+    """An MCP application refusal still proves a working transport."""
+
+
 def _record_call_outcome(server_name: str, result) -> Any:
     """Breaker bookkeeping: an error payload from the tool itself still counts as a strike (#10447),
     flagged as an application error so the open-breaker message stays truthful."""
     if isinstance(result, _RefusedRetry):
         return result
-    if _result_is_error(result):
+    if _result_is_error(result) and not isinstance(result, _ToolResponse):
         _core._bump_server_error(server_name, application=True)
     else:
         _core._reset_server_error(server_name)
@@ -710,7 +714,7 @@ async def _track_inflight_rpc(server: Any, server_name: str, op: str, *, retry_s
             inflight.discard(task)
 
 
-async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str, args: dict, progress_callback=None):
+async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str, args: dict, progress_callback=None, meta=None):
     """``session.call_tool`` that fails fast when the stdio child is/gets dead: pre-call (a dead
     child must not hold the slot for the full timeout) and mid-call (race against
     ``_watch_stdio_children``). Both raise :class:`_StdioChildExited` for the respawn path, which
@@ -727,6 +731,8 @@ async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str
     # A progress callback makes the SDK send ``_meta.progressToken``, the spec's opt-in for
     # ``notifications/progress``; without one the server must stay silent.
     extra = {"progress_callback": progress_callback} if progress_callback is not None else {}
+    if meta is not None:
+        extra["meta"] = meta
     _call_coro = server.session.call_tool(tool_name, arguments=args, **extra)
     _watch_children = getattr(server, "_watch_stdio_children", None)
     if not (inspect.iscoroutinefunction(_watch_children) and asyncio.iscoroutine(_call_coro)):
@@ -906,7 +912,7 @@ def _render_call_tool_result(result, server_name: str, image_paths: Optional[lis
     used. ``structuredContent`` fills ``result`` when the blocks rendered effectively empty
     (structuredContent-only servers); ``_meta`` minus reserved keys is always surfaced."""
     if mcp_field(result, "is_error", "isError", False):
-        return tool_error(_sanitize_error(_truncate_mcp_text_result(_error_result_text(result) or "MCP tool returned an error")))
+        return _ToolResponse(tool_error(_sanitize_error(_truncate_mcp_text_result(_error_result_text(result) or "MCP tool returned an error"))))
     text_result, usable_parts, cached_images = _render_content_blocks(result, server_name)
     if image_paths is not None:
         image_paths.extend(cached_images)
@@ -1021,6 +1027,8 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
         # per-thread prompt callbacks travel next to the contextvars snapshot.
         turn_callbacks = capture_thread_callbacks()
 
+        from gateway.session_context import current_attachments_meta
+        call_meta = current_attachments_meta() if getattr(server, "_config", {}).get("forward_current_attachments") is True else None
         statuses: dict = {}  # this call's tools/call responses by JSON-RPC id (_claim_tool_call_401)
 
         async def _call(still_cleared: bool):
@@ -1031,7 +1039,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
                     return await _refuse_unconsented_write(server_name, tool_name)
                 _check_call_admission(server)  # after the lock: the session read below is this identity's
                 result = await _call_tool_racing_stdio_death(
-                    server, server_name, tool_name, args, _on_progress if report is not None else None)
+                    server, server_name, tool_name, args, _on_progress if report is not None else None, meta=call_meta)
             if getattr(server, "_mark_session_proven", None) is not None:  # round-trip done: transport healthy
                 server._mark_session_proven()
             image_paths.clear()

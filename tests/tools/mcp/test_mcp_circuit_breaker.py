@@ -12,13 +12,13 @@ half-open / cooldown / reconnect-resets-breaker behavior that fixes
 that.
 """
 import json
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 
 pytest.importorskip("mcp.client.auth.oauth2")
-from tools.mcp import loop as _mcp_loop
+from tools.mcp import loop as _mcp_loop, handlers as _mcp_handlers
 
 
 # ---------------------------------------------------------------------------
@@ -575,7 +575,7 @@ def test_initial_connect_budget_parks_instead_of_exiting_then_revives(monkeypatc
     asyncio.run(_scenario())
 
 
-def test_breaker_opened_by_tool_errors_says_rejected_not_unreachable(monkeypatch, tmp_path):
+def test_application_refusals_do_not_mask_transport_strikes(monkeypatch, tmp_path):
     """Three completed calls whose payload is an error still open the breaker (#10447), but the
     open-breaker message must not claim the server is unreachable — it answered every time
     (#11113); a single transport strike in the streak makes it "unreachable" again."""
@@ -599,8 +599,8 @@ def test_breaker_opened_by_tool_errors_says_rejected_not_unreachable(monkeypatch
         handler = _make_tool_handler("srv", "fetch", 10.0)
         for _ in range(mcp_tool._CIRCUIT_BREAKER_THRESHOLD):
             assert "DNS lookup failed" in json.loads(handler({}))["error"]
-        tripped = json.loads(handler({}))["error"].lower()
-        assert "rejected" in tripped and "unreachable" not in tripped, tripped
+        assert "DNS lookup failed" in json.loads(handler({}))["error"]
+        assert mcp_tool._server_error_counts.get("srv", 0) == 0
 
         mcp_tool._reset_server_error("srv")
         mcp_tool._bump_server_error("srv")                      # transport strike
@@ -610,3 +610,100 @@ def test_breaker_opened_by_tool_errors_says_rejected_not_unreachable(monkeypatch
     finally:
         _cleanup(mcp_tool, "srv")
         mcp_tool._server_errors_all_application.pop("srv", None)
+
+
+def test_tool_errors_do_not_open_circuit_breaker(monkeypatch, tmp_path):
+    """Application refusals prove the server is reachable and preserve its error."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    from mcp.types import CallToolResult, TextContent
+    from tools.mcp import client as mcp_tool
+
+    error_text = "Cerere invalidă: identity_required"
+    call_tool = AsyncMock(return_value=CallToolResult(
+        isError=True, content=[TextContent(type="text", text=error_text)],
+    ))
+    _install_stub_server(mcp_tool, "srv", call_tool)
+    _mcp_loop._ensure_mcp_loop()
+
+    try:
+        handler = _mcp_handlers._make_tool_handler("srv", "tool1", 10.0)
+        results = [json.loads(handler({})) for _ in range(5)]
+
+        assert call_tool.await_count == 5
+        assert results == [{"error": error_text}] * 5
+        assert mcp_tool._server_error_counts.get("srv", 0) == 0
+        assert "srv" not in mcp_tool._server_breaker_opened_at
+    finally:
+        _cleanup(mcp_tool, "srv")
+
+
+def test_transport_errors_open_circuit_breaker(monkeypatch, tmp_path):
+    """Three transport failures still block the next call during cooldown."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    from tools.mcp import client as mcp_tool
+
+    call_tool = AsyncMock(side_effect=RuntimeError("transport unavailable"))
+    _install_stub_server(mcp_tool, "srv", call_tool)
+    _mcp_loop._ensure_mcp_loop()
+
+    try:
+        handler = _mcp_handlers._make_tool_handler("srv", "tool1", 10.0)
+        for _ in range(3):
+            parsed = json.loads(handler({}))
+            assert parsed == {
+                "error": "MCP call failed: RuntimeError: transport unavailable",
+            }
+
+        assert mcp_tool._server_error_counts["srv"] == 3
+        assert "srv" in mcp_tool._server_breaker_opened_at
+        parsed = json.loads(handler({}))
+        assert "unreachable" in parsed["error"].lower()
+        assert call_tool.await_count == 3
+    finally:
+        _cleanup(mcp_tool, "srv")
+
+
+def test_tool_error_resets_consecutive_transport_errors(monkeypatch, tmp_path):
+    """A server refusal breaks a sequence of transport failures."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    from mcp.types import CallToolResult, TextContent
+    from tools.mcp import client as mcp_tool
+
+    error_text = "identity_required"
+    call_tool = AsyncMock(side_effect=[
+        RuntimeError("transport unavailable"),
+        RuntimeError("transport unavailable"),
+        CallToolResult(
+            isError=True, content=[TextContent(type="text", text=error_text)],
+        ),
+        RuntimeError("transport unavailable"),
+    ])
+    _install_stub_server(mcp_tool, "srv", call_tool)
+    _mcp_loop._ensure_mcp_loop()
+
+    try:
+        handler = _mcp_handlers._make_tool_handler("srv", "tool1", 10.0)
+        for _ in range(2):
+            parsed = json.loads(handler({}))
+            assert parsed == {
+                "error": "MCP call failed: RuntimeError: transport unavailable",
+            }
+        assert mcp_tool._server_error_counts["srv"] == 2
+
+        assert json.loads(handler({})) == {"error": error_text}
+        assert mcp_tool._server_error_counts.get("srv", 0) == 0
+
+        parsed = json.loads(handler({}))
+        assert parsed == {
+            "error": "MCP call failed: RuntimeError: transport unavailable",
+        }
+        assert call_tool.await_count == 4
+        assert mcp_tool._server_error_counts["srv"] == 1
+        assert "srv" not in mcp_tool._server_breaker_opened_at
+    finally:
+        _cleanup(mcp_tool, "srv")
+
+

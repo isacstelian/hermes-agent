@@ -100,6 +100,58 @@ def set_current_session_id(session_id: str) -> None:
     os.environ["HERMES_SESSION_ID"] = session_id
 
 
+_CURRENT_ATTACHMENTS: ContextVar = ContextVar("HERMES_CURRENT_ATTACHMENTS", default=_UNSET)
+
+
+def set_current_attachments(paths: Any, content_types: Any) -> None:
+    """Bind immutable host file metadata to the current gateway task."""
+
+    from terminal_backends.credential_files import from_agent_visible_cache_path
+
+    raw_paths = list(paths or [])
+    raw_types = list(content_types or [])
+    attachments = tuple(
+        (
+            from_agent_visible_cache_path(str(path)),
+            str(raw_types[index] or "application/octet-stream")
+            if index < len(raw_types)
+            else "application/octet-stream",
+        )
+        for index, path in enumerate(raw_paths)
+        if path
+    )
+    _CURRENT_ATTACHMENTS.set(attachments)
+
+
+def set_current_message_context(
+    message_id: Any, paths: Any, content_types: Any
+) -> None:
+    """Rebind message-scoped metadata before each logical gateway turn."""
+
+    _SESSION_MESSAGE_ID.set(str(message_id or ""))
+    set_current_attachments(paths, content_types)
+
+
+def current_attachments_meta() -> dict[str, Any] | None:
+    """Return MCP metadata for this Telegram message, if it has files."""
+
+    attachments = _CURRENT_ATTACHMENTS.get()
+    platform = get_session_env("HERMES_SESSION_PLATFORM", "")
+    message_id = get_session_env("HERMES_SESSION_MESSAGE_ID", "")
+    if attachments is _UNSET or not attachments or platform != "telegram" or not message_id:
+        return None
+    return {
+        "ai.hermes/current-attachments": {
+            "platform": platform,
+            "message_id": message_id,
+            "files": [
+                {"path": path, "content_type": content_type}
+                for path, content_type in attachments
+            ],
+        }
+    }
+
+
 @contextmanager
 def scoped_current_session_id(session_id: str | None = None) -> Iterator[None]:
     """Bind a task-local session id and restore the prior value on exit; never touches
@@ -185,6 +237,7 @@ def set_session_vars(
     tokens.append(_SESSION_ASYNC_DELIVERY.set(bool(async_delivery)))
     tokens.append(_SESSION_HISTORY_DELIVERY.set(_UNSET if session_history_delivery is None else session_history_delivery))
     tokens.append(_SESSION_TURN_EVENT.set(turn_event))
+    set_current_attachments(getattr(turn_event, "media_urls", None), getattr(turn_event, "media_types", None))
     _runtime_cwd("set_session_cwd", cwd)
     return tokens
 
@@ -200,6 +253,7 @@ def clear_session_vars(tokens: list) -> None:
     _SESSION_ASYNC_DELIVERY.set(_UNSET)
     _SESSION_HISTORY_DELIVERY.set(_UNSET)
     _SESSION_TURN_EVENT.set(None)
+    _CURRENT_ATTACHMENTS.set(())
     _runtime_cwd("clear_session_cwd")
 
 
@@ -214,6 +268,7 @@ def reset_session_vars() -> None:
     _SESSION_ASYNC_DELIVERY.set(_UNSET)
     _SESSION_HISTORY_DELIVERY.set(_UNSET)
     _SESSION_TURN_EVENT.set(None)
+    _CURRENT_ATTACHMENTS.set(())
     _runtime_cwd("clear_session_cwd")
 
 
