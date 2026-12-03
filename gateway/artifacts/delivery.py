@@ -1,4 +1,5 @@
 """Keep the source sandbox alive through final extraction, including first-turn creation."""
+import asyncio
 from contextlib import contextmanager
 from contextvars import ContextVar
 
@@ -91,3 +92,12 @@ def stream_media_scope(runner, event):
         task_id = resolver(event.source)
     with task_scope(task_id or ""):
         yield
+
+
+async def stage_background_prompt(prompt, media_urls, task_id, stager):
+    if media_urls:
+        failures = await asyncio.to_thread(stager, list(media_urls), task_id)
+        if failures:
+            names = ", ".join(name for name, _ in failures[:3])
+            prompt = f"[Attachment staging failed for {names}; those files are unavailable.]\n\n" + prompt
+    return prompt

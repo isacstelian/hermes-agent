@@ -27,8 +27,8 @@ def test_generated_image_is_bridged_into_remote_docker(tmp_path, monkeypatch):
     image_path.write_bytes(b"real generated image bytes")
 
     monkeypatch.setenv("HERMES_HOME", str(profile_home))
-    monkeypatch.setattr("terminal_backends.credential_files.get_credential_file_mounts", lambda: [])
-    monkeypatch.setattr("terminal_backends.credential_files.get_skills_directory_mount", lambda: [])
+    monkeypatch.setattr("terminal_backends.credential_files.get_credential_file_mounts", list)
+    monkeypatch.setattr("terminal_backends.credential_files.get_skills_directory_mount", list)
     monkeypatch.setattr(
         docker_env, "_get_active_profile_name", lambda: "remote-image-integration"
     )

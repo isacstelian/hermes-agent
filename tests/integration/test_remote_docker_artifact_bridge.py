@@ -37,7 +37,7 @@ def test_real_ssh_daemon_round_trips_docx_and_large_pdf(tmp_path, monkeypatch):
             hashlib.sha256(payload).hexdigest(),
         )
     monkeypatch.setattr(
-        "terminal_backends.credential_files.get_credential_file_mounts", lambda: []
+        "terminal_backends.credential_files.get_credential_file_mounts", list
     )
     monkeypatch.setattr(
         "terminal_backends.credential_files.get_skills_directory_mount",

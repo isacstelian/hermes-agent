@@ -1,13 +1,12 @@
 """Finite background tasks launched by the gateway /bg command."""
 
-import asyncio
 from contextlib import suppress
 import logging
 import os
 from typing import Optional
 
 from agent.i18n import t
-from gateway.artifacts.delivery import task_scope, format_drop_notice, batch_failed, notify_batch_failure
+from gateway.artifacts.delivery import task_scope, format_drop_notice, batch_failed, notify_batch_failure, stage_background_prompt
 from gateway.media_fetch import acquire_media_delivery_lease, stage_inbound_media
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter
@@ -75,12 +74,7 @@ class GatewayBackgroundMixin:
             turn_route = self._resolve_turn_agent_config(prompt, model, runtime_kwargs, tier=service_tier)
 
             # Enrich the prompt with image descriptions (same as the main flow).
-            enriched_prompt = prompt
-            if media_urls:
-                failures = await asyncio.to_thread(stage_inbound_media, list(media_urls), task_id)
-                if failures:
-                    names = ", ".join(name for name, _ in failures[:3])
-                    enriched_prompt = f"[Attachment staging failed for {names}; those files are unavailable.]\n\n" + enriched_prompt
+            enriched_prompt = await stage_background_prompt(prompt, media_urls, task_id, stage_inbound_media)
             image_paths = [
                 path for i, path in enumerate(media_urls)
                 if (media_types[i] if i < len(media_types) else "").startswith("image/")
