@@ -192,8 +192,7 @@ async def prepare_context(adapter, request, body, gateway_session_key, durable_k
             return None, error
         if instructions is None:
             instructions = stored.get('instructions')
-    if not body.get('conversation_history') and not history:
-        history.extend(messages[:-1])
+    history.extend(messages[:-1])
     user_message = messages[-1].get('content', '') if messages else ''
     if not _content_has_visible_payload(user_message):
         return None, _error_response('No user message found in input', 400)
