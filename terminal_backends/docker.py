@@ -25,6 +25,10 @@ from pathlib import Path
 from typing import Optional
 
 from terminal_backends.artifacts.docker import DockerArtifacts
+from terminal_backends.artifacts.remote import (
+    docker_endpoint_is_remote, _volume_spec_uses_host_path, _extra_args_use_host_bind,
+    stage_remote_auto_inputs,
+)
 from hermes_constants import get_hermes_home
 from terminal_backends.environment import BaseEnvironment, FileFetchError, EnvironmentConnectionError, _SHELL_ENV_NAME_RE, get_sandbox_dir
 from terminal_backends.config import (
@@ -701,6 +705,10 @@ class DockerEnvironment(BaseEnvironment):
             volumes = []
 
         _ensure_docker_available()
+        self._docker_exe = find_docker() or "docker"
+        self._remote_endpoint = docker_endpoint_is_remote(self._docker_exe)
+        self._managed_persistent_mounts = {}
+        self._volume_profile = shared_container_key or _get_active_profile_name()
 
         resource_args = self._resource_args(image, cpu, memory, disk, network, shm_size, extra_args)
         volume_args, writable_args = self._mount_args(volumes, host_cwd, auto_mount_cwd, task_id)
@@ -711,11 +719,17 @@ class DockerEnvironment(BaseEnvironment):
                 mount, cwd)
             cwd = mount
             self.cwd = mount
-        volume_args.extend(_readonly_skill_mount_args())
+        if not self._remote_endpoint:
+            volume_args.extend(_readonly_skill_mount_args())
         egress_label, egress_volume_args, egress_host_args, env_args, validated_extra = (
             self._egress_and_env_args(extra_args))
         volume_args.extend(egress_volume_args)
-        user_args = _host_user_args(run_as_host_user)
+        if self._remote_endpoint and (egress_volume_args or _extra_args_use_host_bind(validated_extra)):
+            raise RuntimeError("Docker daemon is remote; egress and docker_extra_args cannot use host bind mounts")
+        effective_host_user = run_as_host_user and not self._remote_endpoint
+        user_args = _host_user_args(effective_host_user)
+        if not (effective_host_user and user_args):
+            self._remote_home = "/root"
 
         # Resolved once so it works when /usr/local/bin is not in PATH (macOS services).
         self._docker_exe = find_docker() or "docker"
@@ -732,7 +746,7 @@ class DockerEnvironment(BaseEnvironment):
                 "skipping --init and mounting /run with exec.",
                 image)
         security_args = _build_security_args(
-            run_as_host_user and bool(user_args), run_exec=image_uses_s6_init, snap_compat=snap_compat)
+            effective_host_user and bool(user_args), run_exec=image_uses_s6_init, snap_compat=snap_compat)
         self._snap_compat = snap_compat
         if snap_compat:
             logger.warning(
@@ -782,6 +796,15 @@ class DockerEnvironment(BaseEnvironment):
         # Init-time env forwarding args seed the snapshot.
         self._init_env_args = self._build_init_env_args()
         self.init_session()
+        self._container_generation += 1
+        self._stage_remote_auto_inputs()
+
+    @property
+    def remote_endpoint(self):
+        return self._remote_endpoint
+
+    def _stage_remote_auto_inputs(self):
+        return stage_remote_auto_inputs(self)
 
     # --- __init__ helpers ---
     def _egress_and_env_args(self, extra_args) -> tuple[str, list[str], list[str], list[str], list[str]]:
@@ -870,13 +893,15 @@ class DockerEnvironment(BaseEnvironment):
             if ":" not in vol:
                 logger.warning("Docker volume '%s' missing colon, skipping", vol)
                 continue
+            if self._remote_endpoint and _volume_spec_uses_host_path(vol):
+                raise RuntimeError("docker_volumes contains a host bind path but the Docker daemon is remote")
             volume_args.extend(["-v", vol])
         workspace_explicitly_mounted = any(":/workspace" in v for v in volume_args)
 
         host_cwd_abs = _abs_host_cwd(host_cwd) if host_cwd else ""
         windows_cwd = _is_windows_drive_path(host_cwd or "") or _is_windows_drive_path(host_cwd_abs)
         host_dir_exists = bool(host_cwd_abs) and os.path.isdir(host_cwd_abs)
-        should_bind = host_dir_exists and (auto_mount_cwd or windows_cwd)
+        should_bind = not self._remote_endpoint and host_dir_exists and (auto_mount_cwd or windows_cwd)
         if (auto_mount_cwd or windows_cwd) and host_cwd and not host_dir_exists:
             logger.debug("Skipping docker cwd mount: host_cwd is not a valid directory: %s", host_cwd)
 
@@ -902,7 +927,15 @@ class DockerEnvironment(BaseEnvironment):
         mount_workspace = not bind_at_workspace and not workspace_explicitly_mounted
 
         writable_args: list[str] = []
-        if self._persistent:
+        if self._persistent and self._remote_endpoint:
+            key = hashlib.sha256(f"{task_id}\0{self._volume_profile}".encode()).hexdigest()[:16]
+            for target, label in (("/root", "home"), ("/workspace", "workspace")):
+                if target == "/workspace" and not mount_workspace:
+                    continue
+                volume = f"hermes-{label}-{key}"
+                writable_args.extend(["--mount", f"type=volume,source={volume},target={target}"])
+                self._managed_persistent_mounts[target] = ("volume", volume)
+        elif self._persistent:
             # _sandbox_dir_name(): a raw session-key task_id carries colons,
             # which `-v` reads as extra spec fields (exit 125).
             sandbox = get_sandbox_dir() / "docker" / _sandbox_dir_name(task_id)
@@ -914,6 +947,7 @@ class DockerEnvironment(BaseEnvironment):
                 os.makedirs(self._workspace_dir, exist_ok=True)
                 self._sandbox_mounts.append((self._workspace_dir, "/workspace"))
             for host_dir, container_path in self._sandbox_mounts:
+                self._managed_persistent_mounts[container_path] = ("bind", host_dir)
                 writable_args += ["-v", f"{host_dir}:{container_path}"]
         else:
             writable_args += ["--tmpfs", "/workspace:rw,exec,size=10g"] if mount_workspace else []
