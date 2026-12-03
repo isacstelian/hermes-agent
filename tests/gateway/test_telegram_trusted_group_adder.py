@@ -892,3 +892,47 @@ async def test_migration_persistence_failure_revokes_old_without_activating_new(
     assert json.loads(state_path.read_text(encoding="utf-8")) == {
         "chat_ids": ["-100"]
     }
+
+
+@pytest.mark.asyncio
+async def test_reconciled_group_runs_through_durable_native_admission(tmp_path, monkeypatch):
+    from gateway.config import GatewayConfig
+    from gateway.platforms.base import SendResult
+    from gateway.run import GatewayRunner
+    from gateway.session_authority import initialize_session_authority
+    from gateway.session_results import execution_result
+    from persistence_assembly import close_stores_under
+    from tests.waiting import async_wait_until
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
+    adapter = _adapter(trusted=[111])
+    adapter._write_update_receipt = Mock()
+    await adapter._trusted_groups._handle_my_chat_member(_membership_update(), None)
+    runner.adapters = {Platform.TELEGRAM: adapter}
+    authority = await initialize_session_authority(runner, profile_id="default", instance_id="trusted-groups")
+    runner._wire_adapter_handlers(adapter)
+    sent, turns = [], []
+
+    async def send(chat_id, content, **kwargs):
+        sent.append(content)
+        return SendResult(success=True, message_id="sent")
+
+    async def turn(event, *args, **kwargs):
+        turns.append(event.text)
+        execution_result.get()["result"] = {"final_response": "ok", "messages": []}
+        return "ok"
+
+    monkeypatch.setattr(adapter, "send", send)
+    monkeypatch.setattr(runner, "_handle_message_with_agent", turn)
+    try:
+        from datetime import datetime, timezone
+        message = _message()
+        message.date = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        adapter._enqueue_text_event(adapter._build_message_event(message, MessageType.TEXT))
+        await async_wait_until(lambda: bool(sent) and not adapter._background_tasks, timeout=20,
+                               what="reply to reconciled enrolled group")
+        assert sent == ["ok"]
+        assert turns == ["hello"]
+    finally:
+        close_stores_under(authority.persistence.scope.profile_dir)

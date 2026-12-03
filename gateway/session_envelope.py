@@ -43,6 +43,10 @@ def _native_metadata(event):
     metadata = event.metadata
     if not metadata:
         return {}
+    # Enrollment is checked live by the intake adapter. Plugins see the signal before
+    # admission; durable replay must not turn it into a stored authorization grant.
+    if event.source.platform.value == 'telegram' and metadata == {'telegram_auto_authorized_group_active': True}:
+        return {}
     if (not isinstance(metadata, dict) or event.source.platform.value != 'whatsapp'
             or not set(metadata) <= _WHATSAPP_METADATA):
         return None
