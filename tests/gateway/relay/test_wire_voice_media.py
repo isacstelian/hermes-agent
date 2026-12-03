@@ -47,7 +47,7 @@ class TestVoiceMessageType:
         assert ev.message_type == MessageType.VOICE
 
     def test_wire_audio_still_parses_to_message_type_audio(self):
-        """Music files keep the non-STT type — the connector must not have
+        """Audio files keep their distinct type — the connector must not have
         collapsed them (it doesn't), and the gateway must not either."""
         ev = _event_from_wire(_wire_event("audio"))
         assert ev.message_type == MessageType.AUDIO
@@ -153,7 +153,7 @@ class TestSttGate:
         assert ev.media_types == [""]
         assert _event_media_is_stt_input(ev, 0) is True
 
-    def test_legacy_audio_typed_voice_note_stays_out_of_stt(self):
+    def test_legacy_audio_typed_voice_note_is_stt_eligible(self):
         from gateway.run import _event_media_is_stt_input
 
         ev = _event_from_wire(
@@ -163,9 +163,9 @@ class TestSttGate:
                 media_urls=["https://gw/relay/media/x"],
             )
         )
-        assert _event_media_is_stt_input(ev, 0) is False
+        assert _event_media_is_stt_input(ev, 0) is True
 
-    def test_music_upload_is_never_stt_eligible(self):
+    def test_music_upload_is_stt_eligible(self):
         from gateway.run import _event_media_is_stt_input
 
         ev = _event_from_wire(
@@ -175,7 +175,7 @@ class TestSttGate:
                 media_urls=["https://cdn/x/song.mp3"],
             )
         )
-        assert _event_media_is_stt_input(ev, 0) is False
+        assert _event_media_is_stt_input(ev, 0) is True
 
 class TestUrlMimePairingThroughLocalization:
     """The end-to-end invariant my unit tests originally missed.

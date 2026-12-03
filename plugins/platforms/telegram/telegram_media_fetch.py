@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+from gateway.platforms.event import MessageType
+
 logger = logging.getLogger("plugins.platforms.telegram.adapter")
 
 # Backoff (seconds) before each further attempt of one inbound file fetch.
@@ -119,6 +121,10 @@ async def cache_replied_media(adapter: Any, msg: Any, event: Any) -> None:
             setattr(event, VOICE_TYPED_ATTR, getattr(event, TYPED_ATTR))
             note += " [Any transcript quoted above is that replied-to voice note, not this message.]"
         adapter._attach_cached(event, cached, note, "[Telegram] Cached replied-to %s at %s", retype=not spoken)
+        if not spoken and cached.kind == "audio" and len(event.media_urls) == 1:
+            # This is quoted context, not a new audio upload. DOCUMENT survives native replay
+            # without opting the bot's own voice or a quoted music file into auto-STT.
+            event.message_type = MessageType.DOCUMENT
         return
     if status == "oversized":
         limit_mb = getattr(adapter, "_max_doc_bytes", 20 * 1024 * 1024) // (1024 * 1024)

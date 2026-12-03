@@ -848,7 +848,7 @@ def test_typed_reply_to_a_voice_note_keeps_its_type_and_reaches_stt(is_voice, fr
 
         await adapter._cache_replied_media(msg, event)
 
-        assert event.message_type == (MessageType.TEXT if spoken else MessageType.AUDIO)
+        assert event.message_type == (MessageType.TEXT if spoken else MessageType.DOCUMENT)
         assert _event_media_is_stt_input(event, 0) is spoken
         assert ("not this message" in event.text) is spoken
         runner = object.__new__(GatewayRunner)
