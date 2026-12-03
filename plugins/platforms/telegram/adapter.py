@@ -122,7 +122,7 @@ try:
     except ImportError:
         LinkPreviewOptions = None
     from telegram.ext import (
-        Application, CommandHandler, CallbackQueryHandler, InlineQueryHandler, MessageHandler as TelegramMessageHandler,
+        Application, CommandHandler, CallbackQueryHandler, ChatMemberHandler, InlineQueryHandler, MessageHandler as TelegramMessageHandler,
         ContextTypes, TypeHandler, filters)
     from telegram.constants import ParseMode, ChatType
     from telegram.request import HTTPXRequest
@@ -132,13 +132,16 @@ except ImportError as _import_exc:
     logger.log(logging.DEBUG if _import_exc.name == "telegram" else logging.WARNING, "[Telegram] python-telegram-bot import failed: %s", _import_exc, exc_info=True)
     TELEGRAM_AVAILABLE = False
     Update = Bot = Message = InlineKeyboardButton = InlineKeyboardMarkup = Application = Any
-    CommandHandler = CallbackQueryHandler = InlineQueryHandler = TypeHandler = TelegramMessageHandler = HTTPXRequest = Any
+    CommandHandler = CallbackQueryHandler = ChatMemberHandler = InlineQueryHandler = TypeHandler = TelegramMessageHandler = HTTPXRequest = Any
     LinkPreviewOptions = filters = ParseMode = ChatType = None
 
     # Mock so ContextTypes.DEFAULT_TYPE annotations don't crash class definition without the lib.
     ContextTypes = type("_MockContextTypes", (), {"DEFAULT_TYPE": Any})
 
 import sys
+
+from functools import cached_property
+from plugins.platforms.telegram.trusted_groups import TrustedGroups
 
 from gateway.authz_mixin import _coerce_allow_set
 from agent.i18n import get_language, t
@@ -269,7 +272,7 @@ def check_telegram_requirements() -> bool:
     """
     global TELEGRAM_AVAILABLE, Update, Bot, Message, InlineKeyboardButton
     global InlineKeyboardMarkup, LinkPreviewOptions, Application
-    global CommandHandler, CallbackQueryHandler, InlineQueryHandler, TelegramMessageHandler
+    global CommandHandler, CallbackQueryHandler, ChatMemberHandler, InlineQueryHandler, TelegramMessageHandler
     global ContextTypes, filters, ParseMode, ChatType, HTTPXRequest, TypeHandler
     if TELEGRAM_AVAILABLE:
         return True
@@ -288,6 +291,7 @@ def check_telegram_requirements() -> bool:
         Application, CommandHandler, CallbackQueryHandler, InlineQueryHandler, TelegramMessageHandler = (
             getattr(_ext, n) for n in ("Application", "CommandHandler", "CallbackQueryHandler", "InlineQueryHandler", "MessageHandler"))
         ContextTypes, filters, TypeHandler = _ext.ContextTypes, _ext.filters, _ext.TypeHandler
+        ChatMemberHandler = _ext.ChatMemberHandler
         ParseMode, ChatType = _const.ParseMode, _const.ChatType
         HTTPXRequest = _req.HTTPXRequest
     except (ImportError, AttributeError):
@@ -472,6 +476,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
 
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform.TELEGRAM)
+        self._trusted_groups = TrustedGroups(self)
         extra = self.config.extra
         self._app: Optional[Application] = None
         self._seen_update_ids: dict = {}
@@ -2533,6 +2538,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         (#46298).
         """
         try:
+            await self._trusted_groups._reconcile_telegram_auto_authorized_groups()
             try:
                 await self._register_command_menu()
             except Exception as e:
@@ -2712,6 +2718,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         created_filter = getattr(getattr(filters, "StatusUpdate", None), "FORUM_TOPIC_CREATED", None)
         if created_filter is not None:
             app.add_handler(TelegramMessageHandler(created_filter, self._handle_forum_topic_created))
+        app.add_handler(TelegramMessageHandler(filters.StatusUpdate.MIGRATE, self._trusted_groups._handle_chat_migration))
+        app.add_handler(ChatMemberHandler(self._trusted_groups._handle_my_chat_member, chat_member_types=ChatMemberHandler.MY_CHAT_MEMBER))
         app.add_handler(CallbackQueryHandler(self._handle_callback_query))
         # Inline command picker; inert until the owner enables inline mode via BotFather /setinline.
         app.add_handler(InlineQueryHandler(self._handle_inline_query))
@@ -4306,6 +4314,9 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             return
         self._accept_update()
         data = query.data or ""
+        if not self._trusted_groups.admits(getattr(query.message, "chat_id", ""), getattr(getattr(query.message, "chat", None), "type", None)):
+            await query.answer(text="Acest grup nu este autorizat.")
+            return
         cb = self._callback_ctx(query)
         # Model picker / generic choice picker (/reasoning, /fast) need a chat id.
         for prefixes, handler, states in (
@@ -5218,14 +5229,20 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             return False
         return f"{chat_id}:{self._topic_id_or_general(self._effective_message_thread_id(message))}" in topics
 
+    @cached_property
+    def _trusted_groups(self):
+        return TrustedGroups(self)
+
     def _telegram_allowed_chats(self) -> set[str]:
         """Group chat IDs the bot responds in (non-empty: others need ``guest_mode`` + @mention; DMs never
         filtered; empty = no restriction)."""
-        return self._extra_str_set("allowed_chats", "TELEGRAM_ALLOWED_CHATS")
+        return (self._trusted_groups.allowed_chats("allowed_chats") if self._trusted_groups._telegram_auto_allow_groups_from_trusted_adders()
+                else self._extra_str_set("allowed_chats", "TELEGRAM_ALLOWED_CHATS"))
 
     def _telegram_group_allowed_chats(self) -> set[str]:
         """Return Telegram chats authorized at group scope."""
-        return self._extra_str_set("group_allowed_chats", "TELEGRAM_GROUP_ALLOWED_CHATS")
+        return (self._trusted_groups.allowed_chats("group_allowed_chats") if self._trusted_groups._telegram_auto_allow_groups_from_trusted_adders()
+                else self._extra_str_set("group_allowed_chats", "TELEGRAM_GROUP_ALLOWED_CHATS"))
 
     def _telegram_observe_allowed_chats(self) -> set[str]:
         """Chats where observed group context may use a shared source: ``group_allowed_chats`` ∩
@@ -5778,6 +5795,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             return False
         chat_id_str = self._chat_id_str(message)
         if self._telegram_exclusive_bot_mentions() and self._explicit_bot_mentions_exclude_self(message):
+            return False
+        if not self._trusted_groups.admits(chat_id_str, "group"):
             return False
         # Resolve once; _message_mentions_bot is not re-called below in guest mode.
         guest_mention = self._is_guest_mention(message)
@@ -6436,6 +6455,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             user_id=source.user_id, user_name=source.user_name,
             reply_to_message_id=reply_to_id, reply_to_text=reply_to_text, auto_skill=topic_skill,
             channel_prompt=group_identity_prompt(self, message, channel_prompt), reply_expected=group_reply_expected(self, message, chat_type),
+            metadata=({"telegram_auto_authorized_group_active": True} if self._trusted_groups._telegram_auto_authorized_group_event_active(source) else {}),
             edit_revision=self._edit_revision(message, update_id), timestamp=message.date)
 
     @staticmethod
@@ -6604,7 +6624,8 @@ def _apply_yaml_config(yaml_cfg: dict, telegram_cfg: dict) -> dict | None:
     _bridge_gate(
         "group_allowed_chats", "TELEGRAM_GROUP_ALLOWED_CHATS",
         telegram_cfg.get("group_allowed_chats") or _telegram_extra.get("group_allowed_chats"))
-    for _key in ("guest_mode", "disable_link_previews", "observe_unmentioned_group_messages", "free_response_topics"):
+    for _key in ("guest_mode", "disable_link_previews", "observe_unmentioned_group_messages", "free_response_topics",
+                 "auto_allow_groups_from_trusted_adders", "trusted_group_adders"):
         if _key in telegram_cfg:
             extras.setdefault(_key, telegram_cfg[_key])
     # Pass through telegram-specific extra keys but EXCLUDE generic shared-config keys: _merge_platform_map

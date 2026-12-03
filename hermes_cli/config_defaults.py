@@ -943,6 +943,8 @@ DEFAULT_CONFIG = {
         # streaming.enabled master switch still gates everything.
         "platforms": {
             "telegram": {"streaming": True},
+        "auto_allow_groups_from_trusted_adders": False,
+        "trusted_group_adders": [],
             "discord": {"streaming": False},
             "slack": {"streaming": False},
         },

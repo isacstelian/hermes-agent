@@ -890,6 +890,15 @@ class GatewayAuthorizationMixin:
         if source.platform == Platform.WEBHOOK or getattr(_registry_entry(source.platform), "trusted_inbound", False) is True:
             return True
 
+        if source.platform == Platform.TELEGRAM:
+            adapter = self._intake_adapter_for(source) or self._delivery_adapter_for(source)
+            groups = getattr(adapter, "_trusted_groups", None)
+            if groups is not None and groups.admits(source.chat_id, source.chat_type) is False:
+                return False
+            if groups is not None and groups._telegram_auto_allow_groups_from_trusted_adders() is True:
+                if source.chat_id in groups.allowed_chats("group_allowed_chats"):
+                    return True
+
         adapter_profile = self._adapter_profile_for_source(source)
         chat_type_norm = str(source.chat_type or "").strip().lower()
         is_group = chat_type_norm in _GROUP_CHAT_TYPES

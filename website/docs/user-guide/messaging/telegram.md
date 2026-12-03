@@ -1676,3 +1676,14 @@ Always set `TELEGRAM_ALLOWED_USERS` to restrict who can interact with your bot. 
 Never share your bot token publicly. If compromised, revoke it immediately via BotFather's `/revoke` command.
 
 For more details, see the [Security documentation](../security.md). You can also use [DM pairing](./index.md#dm-pairing-alternative-to-allowlists) for a more dynamic approach to user authorization.
+
+### Trusted administrator group enrollment (Magic)
+
+Set `telegram.auto_allow_groups_from_trusted_adders: true` and a list of positive Telegram
+user IDs in `telegram.trusted_group_adders` (defaults: `false` and `[]`). A trusted actor
+promoting the bot from member to administrator enrolls the group. Demotion revokes it.
+`state/telegram-auto-authorized-groups.json` stores negative chat IDs within the profile;
+after restart they become active only after `getChatMember` confirms administrator status.
+In this opt-in mode, explicit `allowed_chats` / `group_allowed_chats` and active enrollments
+are the only admitted groups, including button callbacks. Mentions and sender allowlists
+cannot bypass that boundary. Existing mention and topic gates still apply.
