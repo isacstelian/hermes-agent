@@ -1214,3 +1214,19 @@ def test_prune_never_evicts_live_records():
 
     assert {"live-stalling", "live-finalizing", "live-running"} <= survivors
     assert "done-0" not in survivors and len(survivors - {"live-stalling", "live-finalizing", "live-running"}) == ad._MAX_RETAINED_COMPLETED
+
+
+def test_sandbox_async_transcripts(tmp_path, monkeypatch):
+    transcript = tmp_path / "cache/delegation/live/deleg_test/task-0.log"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text("live transcript")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    for backend in ("local", "singularity", "docker"):
+        monkeypatch.setenv("TERMINAL_ENV", backend)
+        combined = {"results": [], "live_transcripts": [str(transcript)]}
+        event, _, _ = ad.completion_event(
+            {"delegation_id": "deleg_test", "session_key": "", "is_batch": True}, combined, "completed")
+        expected = ("/root/.hermes/cache/delegation/live/deleg_test/task-0.log"
+                    if backend == "docker" else str(transcript))
+        assert event["live_transcripts"] == [expected]
+        assert combined["live_transcripts"] == [str(transcript)]

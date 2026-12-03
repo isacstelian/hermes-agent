@@ -434,6 +434,27 @@ def to_agent_visible_cache_path(host_path: str, container_base: str = "/root/.he
     return mapped if mapped is not None else host_path
 
 
+def to_agent_visible_skill_path(host_path: str) -> str:
+    """Use the same skill roots as mounts, including external and project skills."""
+    backend = _terminal_backend()
+    base = "/root/.hermes"
+    if backend == "ssh":
+        from terminal_backends.ssh import ssh_shell_hermes_base
+        base = ssh_shell_hermes_base()
+    elif backend in _HOME_RELATIVE_BACKENDS:
+        base = "~/.hermes"
+    elif backend not in ("docker", "modal"):
+        return host_path
+    path = Path(host_path)
+    for root, target in _skill_dir_roots(base):
+        try:
+            relative = path.relative_to(root)
+        except ValueError:
+            continue
+        return posixpath.join(target, relative.as_posix())
+    return host_path
+
+
 def iter_cache_files(container_base: str = "/root/.hermes") -> list[dict[str, str]]:
     """Per-file cache entries (Modal upload/resync); skips symlinks. ``cache/generated`` is
     never swept, so only its files from the last ``MEDIA_CACHE_MAX_AGE_HOURS`` are synced —

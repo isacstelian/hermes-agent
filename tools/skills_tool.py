@@ -10,6 +10,7 @@ import logging
 import os
 import time
 from contextlib import contextmanager, suppress
+from terminal_backends.credential_files import to_agent_visible_skill_path
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -719,7 +720,7 @@ def skill_view(
         result = {
             "success": True, "name": skill_name, "description": frontmatter.get("description", ""),
             "tags": tags, "related_skills": related_skills, "content": rendered_content,
-            "path": rel_path, "skill_dir": str(skill_dir) if skill_dir else None,
+            "path": rel_path, "skill_dir": to_agent_visible_skill_path(str(skill_dir)) if skill_dir else None,
             "linked_files": linked_files if linked_files else None,
             "usage_hint": "To view linked files, call skill_view(name, file_path) where file_path is e.g. 'references/api.md' or 'assets/config.yaml'" if linked_files else None,
             **readiness,

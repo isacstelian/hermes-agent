@@ -1035,10 +1035,12 @@ def completion_event(record: dict[str, Any], result: dict[str, Any], status: str
                                         for r in children]}
     dispatched_at = record.get("dispatched_at") or time.time()
     completed_at = record.get("completed_at") or time.time()
+    from terminal_backends.credential_files import to_agent_visible_cache_path
     if is_batch:
         payload = {
             "is_batch": True, "results": result.get("results") or [],
-            "live_transcripts": result.get("live_transcripts"), "error": result.get("error"),
+            "live_transcripts": [to_agent_visible_cache_path(path) for path in result["live_transcripts"]]
+            if result.get("live_transcripts") is not None else None, "error": result.get("error"),
             "total_duration_seconds": result.get("total_duration_seconds"),
             **({"group": result["group"]} if result.get("group") is not None else {})}
     else:

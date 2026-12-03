@@ -2142,3 +2142,27 @@ class TestAtomicChildCredentialBundle(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_sandbox_dispatch_transcripts(tmp_path, monkeypatch):
+    from pathlib import Path
+    from agent.subagents import spawn
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(spawn, "_build_child_agent", lambda **kw: MagicMock())
+    monkeypatch.setattr(spawn, "_run_single_child", lambda **kw: {
+        "task_index": kw["task_index"], "status": "completed", "summary": "done",
+        "api_calls": 0, "duration_seconds": 0, "exit_reason": "completed",
+    })
+    for backend in ("local", "docker"):
+        monkeypatch.setenv("TERMINAL_ENV", backend)
+        result = json.loads(spawn.delegate_task(goal="Inspect fixture", parent_agent=_make_mock_parent()))
+        paths = result["live_transcripts"]
+        assert paths
+        for path in paths:
+            if backend == "docker":
+                assert path.startswith("/root/.hermes/cache/delegation/live/")
+                host_path = tmp_path / "cache/delegation/live" / Path(path).parent.name / Path(path).name
+            else:
+                host_path = Path(path)
+            assert host_path.is_file()
+        assert result["results"][0]["live_transcript"] == paths[0]

@@ -14,6 +14,7 @@ tool calls or reasoning.
 import logging
 import time
 import weakref
+from terminal_backends.credential_files import to_agent_visible_cache_path
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -550,7 +551,7 @@ def _build_children(
         _writer = live_writers[i] if i < len(live_writers) else None
         if _writer is not None:
             child.tool_progress_callback = wrap_progress_callback(getattr(child, "tool_progress_callback", None), _writer)
-            child._live_transcript_path = str(_writer.path)
+            child._live_transcript_path = to_agent_visible_cache_path(str(_writer.path))
         if route.report() is not None:
             child._delegate_route = route.report()
         if live_deleg_id:
@@ -712,6 +713,7 @@ def delegate_task(
         task_list, context, model=creds.get("model"), provider=creds.get("provider"),
         home=_live_home,
     )
+    live_paths = [to_agent_visible_cache_path(path) for path in live_paths]
     if refused:  # settled before anything runs: transcripts and manifest show the refusal (async units skip them)
         _settle_refused_transcripts(refused, live_deleg_id, live_writers, _live_home)
     _announce_batch(parent_agent, len(task_list), live_deleg_id)

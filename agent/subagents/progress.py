@@ -247,6 +247,8 @@ def _resolve_workspace_hint(parent_agent) -> Optional[str]:
     from terminal_backends.config import coerce_ssh_remote_cwd
 
     env_type = terminal_env("TERMINAL_ENV", "local")
+    if env_type.strip().lower() not in ("local", "singularity"):
+        return None
     on_ssh = env_type.strip().lower() == "ssh"
     session_dir = (
         getattr(parent_agent, "session_cwd", None) if on_ssh
