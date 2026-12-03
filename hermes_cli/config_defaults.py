@@ -1058,6 +1058,7 @@ DEFAULT_CONFIG = {
     # 15000, MiniMax 10000, ElevenLabs 5k-40k model-aware, Gemini 32000, Edge 5000, Mistral 4000,
     # NeuTTS/KittenTTS 2000).
     "tts": {
+        "fallback_provider": "",
         # "edge" (free) | "elevenlabs" (premium) | "openai" | "xai" | "minimax" | "mistral" |
         # "gemini" | "deepinfra" | "neutts" (local) | "kittentts" (local) | "piper" (local)
         "provider": "edge",
@@ -1138,6 +1139,7 @@ DEFAULT_CONFIG = {
     },
 
     "stt": {
+        "fallback_provider": "",
         "enabled": True,
         # Echo the raw transcript of gateway voice messages back as a 🎙️ message.
         "echo_transcripts": True,

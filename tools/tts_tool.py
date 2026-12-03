@@ -252,7 +252,7 @@ def _finalize_voice_delivery(
         opus_path = _convert_to_opus(file_str)
         return (opus_path, True) if opus_path else (file_str, False)
     else:
-        native = provider in _NATIVE_OPUS_PROVIDERS
+        native = provider in _NATIVE_OPUS_PROVIDERS or provider in _FFMPEG_OPUS_PROVIDERS
         return file_str, native and want_opus and file_str.endswith(".ogg")
     if not opted_in:
         return file_str, False
@@ -410,7 +410,14 @@ def _text_to_speech_single(
             provider, error = _select_builtin_engine(provider)
             if error:
                 return error
-            _synthesize_builtin(provider, text, file_str, tts_config, instructions)
+            try:
+                _synthesize_builtin(provider, text, file_str, tts_config, instructions)
+            except Exception as edge_error:
+                if provider != "edge" or str(tts_config.get("fallback_provider") or "").strip().lower() != "piper" or not _check_piper_available():
+                    raise
+                logger.warning("Edge TTS failed (%s); falling back to Piper (local)", str(edge_error) or type(edge_error).__name__)
+                provider = "piper"
+                _generate_piper_tts(text, file_str, tts_config)
         if not os.path.exists(file_str) or os.path.getsize(file_str) == 0:
             return _error_json(f"TTS generation produced no output (provider: {provider})")
 
@@ -466,6 +473,8 @@ def _synthesize_chunks(chunks: list[str], base_path: Path, generated_artifacts: 
         generated_artifacts.add(actual_path)
         encoded_paths.append(actual_path)
         chunk_results.append(chunk_result)
+        if chunk_result.get("provider") == "piper" and provider != "piper":
+            provider = single_kwargs["provider"] = "piper"
     return encoded_paths, chunk_results
 
 

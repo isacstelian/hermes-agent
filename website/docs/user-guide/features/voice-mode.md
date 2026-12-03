@@ -658,3 +658,14 @@ The hallucination filter catches most cases automatically. If you're still getti
 - Use a quieter environment
 - Adjust `silence_threshold` in config (higher = less sensitive)
 - Try a different STT model
+
+Magic release settings: `stt.fallback_provider` defaults to an empty string (disabled).
+When explicitly set, a failed primary transcription is retried once with that provider's
+own model/config; caller model overrides stay on the primary attempt. Upload limits,
+CAF conversion, silence trimming and upstream chunking apply again to the fallback.
+Both failure causes are retained if neither provider succeeds.
+
+`tts.fallback_provider: piper` enables local Piper synthesis after an Edge failure (default:
+empty/disabled). Piper must already be installed/configured. Once a long narration falls
+back, its remaining chunks keep the same Piper voice. Caller-chosen `.ogg` paths retain
+Telegram voice-bubble delivery after container repair.
