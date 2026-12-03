@@ -46,6 +46,7 @@ def fake_telegram_sdk(monkeypatch):
             "LinkPreviewOptions",
             "Application",
             "CommandHandler",
+            "ChatMemberHandler",
             "CallbackQueryHandler",
             "InlineQueryHandler",
             "MessageHandler",
@@ -69,6 +70,7 @@ def fake_telegram_sdk(monkeypatch):
     for name in (
         "Application",
         "CommandHandler",
+            "ChatMemberHandler",
         "CallbackQueryHandler",
         "InlineQueryHandler",
         "MessageHandler",
@@ -120,6 +122,7 @@ def test_lazy_install_rebinds_every_placeholder(monkeypatch, fake_telegram_sdk):
         "InlineKeyboardMarkup",
         "Application",
         "CommandHandler",
+            "ChatMemberHandler",
         "CallbackQueryHandler",
         "InlineQueryHandler",
         "TelegramMessageHandler",

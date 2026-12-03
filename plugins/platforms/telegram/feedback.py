@@ -7,9 +7,9 @@ logger = logging.getLogger(__name__)
 
 def _build_inline_keyboard(value: Any) -> Any:
     """Build a Telegram keyboard from the plugin-neutral metadata shape."""
-    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
     if not isinstance(value, list) or not value:
         return None
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
     rows = []
     for row in value:
         if not isinstance(row, list) or not row:

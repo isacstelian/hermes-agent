@@ -521,11 +521,8 @@ def _record_bot_loop_guard_send(
     guard = getattr(self, "_bot_loop_guard", None)
     if guard is None or not result.success:
         return result
-    raw_ids = (
-        (result.raw_response or {}).get("message_ids")
-        if isinstance(result.raw_response, dict)
-        else None
-    )
+    raw = getattr(result, "raw_response", None)
+    raw_ids = raw.get("message_ids") if isinstance(raw, dict) else None
     message_ids = [str(value) for value in (raw_ids or []) if value is not None]
     if not message_ids and result.message_id is not None:
         message_ids = [str(result.message_id)]

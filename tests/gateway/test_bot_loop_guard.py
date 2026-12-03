@@ -130,6 +130,7 @@ async def test_busy_path_counts_a_bot_message_once_before_steering(monkeypatch, 
     runner._peek_session_state = lambda key: SimpleNamespace(turn=SimpleNamespace(agent=object()))
     steer = AsyncMock(return_value=SimpleNamespace(effective_mode="steer", redirected=False, steered=True))
     runner._resolve_busy_steer_or_redirect = steer
+    runner._telegram_bot_origin_allowed = lambda event: True  # this test isolates the generic budget
     events = [MessageEvent(text="more", message_id=str(i), source=_bot(BOT_A)) for i in range(3)]
 
     handled = [await runner._handle_active_session_busy_message(event, "session") for event in events]

@@ -200,7 +200,7 @@ from plugins.platforms.telegram.telegram_live_location import is_redundant_live_
 from plugins.platforms.telegram.telegram_text_photo_pairing import (
     IMAGE_EXTENSIONS as _TELEGRAM_IMAGE_EXTENSIONS, absorb_claimed_text, claim_pending_text, is_image_document, tracking_media_items,
     wait_text_flush)
-from plugins.platforms.telegram.telegram_media_flood import TelegramMediaFloodMixin
+from plugins.platforms.telegram.telegram_media_flood import TelegramMediaFloodMixin, flood_wait_seconds
 from plugins.platforms.telegram.telegram_media_retry import unconfirmed_media_result as _unconfirmed
 from plugins.platforms.telegram import telegram_flood_window as _flood_window
 from plugins.platforms.telegram.telegram_media_fetch import (
@@ -4880,7 +4880,7 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
             if retrying:
                 raise
             from plugins.platforms.telegram.media_retry import is_transient
-            if is_transient(self, e) and os.path.splitext(audio_path)[1].lower() in {".ogg", ".opus", ".mp3", ".m4a"}:
+            if flood_wait_seconds(e) is None and is_transient(self, e) and os.path.splitext(audio_path)[1].lower() in {".ogg", ".opus", ".mp3", ".m4a"}:
                 retry_caption = caption
                 if caption:
                     try:

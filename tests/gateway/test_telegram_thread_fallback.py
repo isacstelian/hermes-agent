@@ -99,6 +99,7 @@ _fake_telegram.constants = _fake_telegram_constants
 _fake_telegram_ext = types.ModuleType("telegram.ext")
 _fake_telegram_ext.Application = object
 _fake_telegram_ext.CommandHandler = object
+_fake_telegram_ext.ChatMemberHandler = object
 _fake_telegram_ext.CallbackQueryHandler = object
 _fake_telegram_ext.InlineQueryHandler = object
 _fake_telegram_ext.MessageHandler = object
