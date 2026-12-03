@@ -1693,3 +1693,10 @@ Magic's bot-origin guard reads `platforms.telegram.extra.allow_bots` before the 
 guard or Telegram startup is refused. It deduplicates messages, limits exchanges by peer
 and chat, tracks reply depth, and retains admission across startup queue replay. The
 upstream `gateway.bot_loop_guard` continues to apply as well.
+
+Magic retains incoming media and outgoing voice uploads for bounded retries (up to 30 minutes),
+including across retryable transport replacement. `platforms.telegram.extra.media_retry_notices`
+defaults to `false`; enable it for Romanian recovery/resend notices. Captions survive failed
+uploads and are sent with the eventual voice or once as text on give-up. Outgoing retries retain
+Magic's previous delivery policy: an upload timeout can produce a duplicate voice message if
+Telegram accepted the first upload without confirming it.

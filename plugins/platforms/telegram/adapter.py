@@ -40,6 +40,7 @@ def _redact_telegram_error_text(error: object, proxy_url: str | None = None) -> 
         return f"<{type(error).__name__}>" if error is not None else text
     try:
         from agent.redact import redact_sensitive_text
+        text = re.sub(r"https?://[^\s<>\"']+/file/[^\s<>\"']+", "<telegram file URL redacted>", text)
         return redact_sensitive_text(text, force=True)
     except Exception:
         return "<telegram error redacted>"
@@ -142,6 +143,7 @@ import sys
 
 from functools import cached_property
 from plugins.platforms.telegram.trusted_groups import TrustedGroups
+from plugins.platforms.telegram.media_retry import MediaRetryMixin, DeferredMedia, retry_dispatch, fetch_current_media
 from gateway.telegram_bot_guard import initialize_guard, guarded_send, _bot_loop_guard_startup_ready
 
 from gateway.authz_mixin import _coerce_allow_set
@@ -400,7 +402,7 @@ class _PollingStallError(RuntimeError):
     """
 
 
-class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramReplacementMixin, TelegramTopicRoutingMixin, TelegramPendingProbeMixin, TelegramMediaFloodMixin, TelegramSendPathRecoveryMixin, TelegramVaultCodeMixin, TelegramFloodCooldownMixin, BasePlatformAdapter):
+class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInboundMixin, TelegramReplacementMixin, TelegramTopicRoutingMixin, TelegramPendingProbeMixin, TelegramMediaFloodMixin, TelegramSendPathRecoveryMixin, TelegramVaultCodeMixin, TelegramFloodCooldownMixin, BasePlatformAdapter):
     """Telegram bot adapter: users/groups, MarkdownV2 replies, forum topics, media."""
 
     # Bound for the per-(chat_id, status_key) status-message cache; FIFO half-trim on overflow.
@@ -478,6 +480,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform.TELEGRAM)
         self._trusted_groups = TrustedGroups(self)
+        self._hermes_home = self._trusted_groups._hermes_home
+        self._media_retry_notices_enabled = self._coerce_bool_extra("media_retry_notices")
         initialize_guard(self)
         extra = self.config.extra
         self._app: Optional[Application] = None
@@ -630,6 +634,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         return bool(getattr(self, "_send_path_degraded", False))
 
     def _mark_connected(self) -> None:
+        self._adopt_media_retries()
         self._drop_delayed_deliveries = False
         super()._mark_connected()
         self._schedule_held_inbound_redispatch()  # PTB will not redeliver these events
@@ -3123,6 +3128,9 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         setattr(self, attr, None)
 
     async def disconnect(self) -> None:
+        manager = getattr(self, "_media_retries", None)
+        if manager is not None and manager.adapter is self and not (self.has_fatal_error and self.fatal_error_retryable):
+            await manager.shutdown()
         """Stop polling/webhook, cancel pending delayed deliveries, and disconnect."""
         # Mark disconnected first so the drop guard short-circuits any flush that wins the race.
         self._mark_disconnected()
@@ -4814,7 +4822,11 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         self, chat_id: str, audio_path: str, caption: Optional[str] = None, reply_to: Optional[str] = None,
         metadata: Optional[dict[str, Any]] = None, **kwargs) -> SendResult:
         """Send audio as a native Telegram voice message or audio file."""
+        retrying = kwargs.pop("_media_retry", False)
+        arrived = self._media_retry_now()
         if not self._bot:
+            if retrying:
+                raise ConnectionError("Telegram reconnecting")
             return SendResult(success=False, error="Not connected")
         _transcoded_voice_path: Optional[str] = None
         source_path = audio_path  # a deferred flood re-upload transcodes again (the temp file is removed below)
@@ -4856,6 +4868,19 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                         chat_id=chat_id, file_path=audio_path, caption=caption, reply_to=reply_to, metadata=metadata)
             return SendResult(success=True, message_id=str(msg.message_id))
         except Exception as e:
+            if retrying:
+                raise
+            from plugins.platforms.telegram.media_retry import is_transient
+            if is_transient(self, e) and os.path.splitext(audio_path)[1].lower() in {".ogg", ".opus", ".mp3", ".m4a"}:
+                retry_caption = caption
+                if caption:
+                    try:
+                        if (await self.send(chat_id, caption, reply_to=reply_to, metadata=metadata)).success:
+                            retry_caption = None
+                    except Exception as caption_error:
+                        logger.warning("[Telegram] voice-retry caption send failed: %s", _redact_telegram_error_text(caption_error))
+                self._media_retry_manager().schedule_voice(chat_id, audio_path, reply_to, metadata, arrived, e, caption=retry_caption)
+                return SendResult(success=True, raw_response={"voice_retry_scheduled": True})
             if (recovered := await self._media_flood_recover(e, chat_id, lambda p: self.send_voice(
                     chat_id, p or source_path, caption, reply_to, metadata, **kwargs), f"voice {os.path.basename(source_path)}",
                     source_path, metadata) or _unconfirmed(e, f"voice {os.path.basename(source_path)}")):
@@ -5713,6 +5738,12 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         attempted and failed — never a silent empty turn. No new event fields (the structured-event refactor
         is out of scope per #23045).
         """
+        if pending := getattr(event, "_magic_media_retry", None):
+            arrived, retry = pending
+            retry_kind = next((name for name in ("photo", "voice", "audio", "video", "document") if getattr(msg, name, None)), "document")
+            if self._defer_media_failure(msg, event, retry_kind, exc, arrived, retry):
+                raise DeferredMedia()
+
         # Inbound media fails before handle_message binds the routed profile.
         with self._media_delivery_scope(event.source):
             named = t("platform.telegram.media.named_suffix", name=display_name) if display_name else ""
@@ -6085,7 +6116,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 self._note_instead_of_media(event, note or "")
                 logger.info("[Telegram] Skipped oversized user %s (size=%s)", kind, getattr(source, "file_size", None))
                 return
-            file_obj, data = await fetch_telegram_file(source, f"user {kind}", local_root(self))
+            file_obj, data = await fetch_current_media(self, source, f"user {kind}", local_root(self))
             if kind == "video":
                 ext = self._ext_from_path(getattr(file_obj, "file_path", None), SUPPORTED_VIDEO_TYPES, ext)
                 cached_path = await cache_video_from_bytes_async(bytes(data), ext=ext)
@@ -6096,7 +6127,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             event.media_types = [mime]
             logger.info("[Telegram] Cached user %s at %s", kind, cached_path)
         except Exception as e:
-            logger.warning("[Telegram] Failed to cache %s: %s", kind, _redact_telegram_error_text(e), exc_info=True)
+            logger.warning("[Telegram] Failed to cache %s: %s", kind, _redact_telegram_error_text(e))
             await self._surface_media_cache_failure(msg, event, label, e)
 
     @staticmethod
@@ -6132,7 +6163,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                     event, f"Document '{display}' is too large or its size could not be verified. Maximum: {self._max_doc_bytes // (1024 * 1024)} MB.")
             # Screenshots/photos sent as documents take the image cache + batching path.
             if is_image_document(doc) or ext in _TELEGRAM_IMAGE_EXTENSIONS:
-                _, image_bytes = await fetch_telegram_file(doc, "image document", local_root(self))
+                _, image_bytes = await fetch_current_media(self, doc, "image document", local_root(self))
                 image_ext = ext if ext in _TELEGRAM_IMAGE_EXTENSIONS else _TELEGRAM_IMAGE_MIME_TO_EXT.get(doc_mime, ".jpg")
                 try:
                     cached_path = await cache_image_from_bytes_async(bytes(image_bytes), ext=image_ext)
@@ -6144,6 +6175,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                         "image/"
                     ) else _TELEGRAM_IMAGE_EXT_TO_MIME.get(image_ext, "image/jpeg"),
                     MessageType.PHOTO, "[Telegram] Cached user image-document at %s")
+                self._note_media_retry_delivery(event, getattr(event, "_magic_media_retry", (None, None))[1])
                 await self._route_photo_event(msg, event)
                 return True
             if not ext and doc.mime_type:
@@ -6155,14 +6187,14 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                     image_mime_to_ext.setdefault(_mime, _ext)
                 ext = image_mime_to_ext.get(doc.mime_type, "")
             if ext in SUPPORTED_VIDEO_TYPES:
-                _, video_bytes = await fetch_telegram_file(doc, "video document", local_root(self))
+                _, video_bytes = await fetch_current_media(self, doc, "video document", local_root(self))
                 self._set_cached_media(
                     event, await cache_video_from_bytes_async(bytes(video_bytes), ext=ext), SUPPORTED_VIDEO_TYPES[ext], MessageType.VIDEO,
                     "[Telegram] Cached user video document at %s")
                 return False  # the caller's tail dispatches (album queue for an album item)
             # Any file type is accepted (authorization is the gate, not the extension); unknown types get
             # application/octet-stream. Image documents already returned above.
-            _, raw_bytes = await fetch_telegram_file(doc, "document", local_root(self))
+            _, raw_bytes = await fetch_current_media(self, doc, "document", local_root(self))
             from gateway.platforms.base import cache_media_bytes_async
             cached = await cache_media_bytes_async(raw_bytes, filename=original_filename or f"document{ext or '.bin'}", mime_type=doc_mime)
             if cached is None:
@@ -6185,7 +6217,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 except UnicodeDecodeError:
                     pass  # binary — agent has the cached path
         except Exception as e:
-            logger.warning("[Telegram] Failed to cache document: %s", _redact_telegram_error_text(e), exc_info=True)
+            logger.warning("[Telegram] Failed to cache document: %s", _redact_telegram_error_text(e))
             await self._surface_media_cache_failure(msg, event, "attachment", e, display_name=getattr(doc, "file_name", None) or None)
         return False
 
@@ -6216,19 +6248,27 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             await self.handle_message(self._apply_telegram_group_observe_attribution(event))
             return
         event = self._apply_telegram_group_observe_attribution(event)
+        manager = getattr(self, "_media_retries", None)
+        if manager is not None and (event.source.chat_id, event.message_id) in manager.incoming:
+            return
+        await self._cache_and_dispatch_media(msg, event, clips=clips)
+
+    @retry_dispatch
+    async def _cache_and_dispatch_media(self, msg, event, *, clips=None):
         claim_pending_text(self, msg, event)  # before the first await: the comment typed just before waits for us
         # Cache photo locally: Telegram's file URLs expire (~1 hour) before vision may run.
         if msg.photo:
             try:
-                file_obj, image_bytes = await fetch_telegram_file(msg.photo[-1], "photo", local_root(self))  # PhotoSize list: largest last
+                file_obj, image_bytes = await fetch_current_media(self, msg.photo[-1], "photo", local_root(self))  # PhotoSize list: largest last
                 ext = self._ext_from_path(file_obj.file_path, [".png", ".webp", ".gif", ".jpeg", ".jpg"], ".jpg")
                 self._set_cached_media(
                     event, await cache_image_from_bytes_async(bytes(image_bytes), ext=ext), f"image/{ext.lstrip('.')}", event.message_type,
                     "[Telegram] Cached user photo at %s")
+                self._note_media_retry_delivery(event, getattr(event, "_magic_media_retry", (None, None))[1])
                 await self._route_photo_event(msg, event)
                 return
             except Exception as e:
-                logger.warning("[Telegram] Failed to cache photo: %s", _redact_telegram_error_text(e), exc_info=True)
+                logger.warning("[Telegram] Failed to cache photo: %s", _redact_telegram_error_text(e))
                 await self._surface_media_cache_failure(msg, event, "photo", e)
         if msg.voice:  # voice/audio cached for STT transcription; video for vision
             await cache_inbound_voice(self, msg, event, clips)
@@ -6241,8 +6281,10 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         absorb_claimed_text(self, msg, event)  # the comment sent just before this attachment joins its turn
         media_group_id = getattr(msg, "media_group_id", None)
         if media_group_id:
+            self._note_media_retry_delivery(event, getattr(event, "_magic_media_retry", (None, None))[1])
             await self._queue_media_group_event(str(media_group_id), event)
             return
+        self._note_media_retry_delivery(event, getattr(event, "_magic_media_retry", (None, None))[1])
         await self.handle_message(event)
 
     async def _queue_media_group_event(self, media_group_id: str, event: MessageEvent) -> None:
