@@ -6,6 +6,8 @@ expose it, so operators could not request networkless Docker execution from
 config.yaml.
 """
 
+import pytest
+
 from tools import terminal_tool
 from terminal_backends import docker as docker_env
 
@@ -65,13 +67,15 @@ def test_every_sandbox_creator_passes_the_full_container_config(monkeypatch):
 def _reuse_guard_harness(
     monkeypatch, *, existing_mode: str, network: bool, extra_args=None, existing_image: str = "python:3.11",
     image_pinned: bool = False, image_pullable: bool = True,
+    existing_state: str = "running", commands=None,
 ):
     """Drive DockerEnvironment through the cross-process reuse path with a
     fake existing container whose NetworkMode is *existing_mode*.
 
     Returns the list of docker commands issued.
     """
-    commands = []
+    if commands is None:
+        commands = []
     monkeypatch.setattr(docker_env.DockerEnvironment, "_remove_stale_config_containers", lambda *a: None)
 
     def fake_run(cmd, *args, **kwargs):
@@ -86,7 +90,7 @@ def _reuse_guard_harness(
             # Matches the egress-aware reuse probe: with egress off the
             # format string is ID\tState\tEgressLabel and docker renders a
             # missing label as "<no value>".
-            Result.stdout = "existing-container-id\trunning\n"
+            Result.stdout = f"existing-container-id\t{existing_state}\n"
         elif len(cmd) > 1 and cmd[1] == "inspect":
             # Two probes share `inspect`: image identity (must match for reuse) and network mode.
             Result.stdout = f"{existing_image}\n" if ".Config.Image" in cmd[3] else f"{existing_mode}\n"
@@ -116,14 +120,40 @@ def _reuse_guard_harness(
     return commands
 
 
-def test_reuse_rejects_networked_container_when_lockdown_requested(monkeypatch):
-    commands = _reuse_guard_harness(monkeypatch, existing_mode="bridge", network=False)
-
-    assert any(cmd[1:3] == ["rm", "-f"] for cmd in commands), (
-        "bridge-networked container must be removed when docker_network=false"
+@pytest.mark.parametrize("existing_state", ["created", "exited", "dead"])
+@pytest.mark.parametrize(
+    ("existing_mode", "network", "expected_network_arg"),
+    [("bridge", False, "--network=none"), ("none", True, None),
+     ("", False, "--network=none"), ("", True, None)],
+)
+def test_reuse_removes_exited_network_mismatch_before_recreation(
+    monkeypatch, existing_mode, network, expected_network_arg, existing_state
+):
+    commands = _reuse_guard_harness(
+        monkeypatch, existing_mode=existing_mode, network=network, existing_state=existing_state
     )
+
+    rm_cmd = next(cmd for cmd in commands if cmd[1] == "rm")
+    assert rm_cmd[1:] == ["rm", "existing-container-id"]
     run_cmd = next(cmd for cmd in commands if len(cmd) > 2 and cmd[1:3] == ["run", "-d"])
-    assert "--network=none" in run_cmd
+    if expected_network_arg is None:
+        assert "--network=none" not in run_cmd
+    else:
+        assert expected_network_arg in run_cmd
+
+
+@pytest.mark.parametrize(
+    ("existing_mode", "network"), [("bridge", False), ("none", True), ("", False), ("", True)]
+)
+def test_reuse_blocks_running_network_mismatch_without_removal(monkeypatch, existing_mode, network):
+    commands = []
+    with pytest.raises(RuntimeError, match="running Docker container.*Stop it after its background work finishes"):
+        _reuse_guard_harness(
+            monkeypatch, existing_mode=existing_mode, network=network, commands=commands
+        )
+
+    assert not any(cmd[1] == "rm" for cmd in commands)
+    assert not any(cmd[1] == "run" for cmd in commands)
 
 
 def test_reuse_keeps_airgapped_container_when_lockdown_requested(monkeypatch):
@@ -133,12 +163,10 @@ def test_reuse_keeps_airgapped_container_when_lockdown_requested(monkeypatch):
     assert not any(cmd[1] == "run" for cmd in commands), "matching container must be reused"
 
 
-def test_reuse_skips_inspect_when_network_enabled(monkeypatch):
-    commands = _reuse_guard_harness(monkeypatch, existing_mode="none", network=True)
+def test_reuse_keeps_networked_container_when_network_enabled(monkeypatch):
+    commands = _reuse_guard_harness(monkeypatch, existing_mode="bridge", network=True)
 
-    # Default-network config never churns containers, even air-gapped ones
-    # (operators may have created them via docker_extra_args).
-    assert not any(cmd[1] == "inspect" and ".HostConfig.NetworkMode" in cmd[3] for cmd in commands)
+    assert any(cmd[1] == "inspect" and ".HostConfig.NetworkMode" in cmd[3] for cmd in commands)
     assert not any(cmd[1] == "rm" for cmd in commands)
     assert not any(cmd[1] == "run" for cmd in commands)
 
@@ -194,7 +222,8 @@ def test_extra_args_network_none_emits_flag_once(monkeypatch):
     flag ONCE: Docker rejects a repeated --network with exit 125, so both together made every
     container start fail (#100248). Without an operator flag the implicit lockdown still applies."""
     for extra in (["--network=none", "--user", "1009:1009"], ["--network", "none"], ["--user", "1009:1009"]):
-        commands = _reuse_guard_harness(monkeypatch, existing_mode="bridge", network=False, extra_args=list(extra))
+        commands = _reuse_guard_harness(monkeypatch, existing_mode="bridge", network=False,
+                                       existing_state="exited", extra_args=list(extra))
         run_cmd = next(cmd for cmd in commands if len(cmd) > 2 and cmd[1:3] == ["run", "-d"])
         network_flags = [a for a in run_cmd if a in ("--network", "--net") or a.startswith(("--network=", "--net="))]
         assert len(network_flags) == 1, (extra, run_cmd)

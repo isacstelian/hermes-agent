@@ -996,9 +996,8 @@ class DockerEnvironment(BaseEnvironment):
     def _attach_existing_container(self, task_label, profile_name, egress_label, network: bool, *, migrate: bool = True) -> bool:
         """Attach to a prior process's labeled container ("ONE long-lived container shared
         across sessions"; opt out via ``docker_persist_across_processes: false``).
-        Network guard is lockdown-only: a bridge container under ``docker_network: false``
-        is removed and recreated, but a ``none`` container under default config is kept so
-        ``--network=none`` in extra args doesn't churn containers every startup."""
+        A network mismatch requires recreation, but a running container must finish its
+        background work before it can be removed."""
         migrated = self._remove_stale_config_containers(
             task_label, profile_name, egress_label, self._labels[_MOUNTS_LABEL_KEY]) if migrate else None
         existing = migrated or self._find_reusable_container(task_label, profile_name, egress_label)
@@ -1039,19 +1038,30 @@ class DockerEnvironment(BaseEnvironment):
                 except (subprocess.TimeoutExpired, OSError) as e:
                     logger.warning("Failed to remove mismatched container %s: %s", container_id[:12], e)
                 return False
-        if not network:
-            actual_mode = self._container_network_mode(container_id)
-            if actual_mode != "none":
-                logger.warning(
-                    "Existing container %s has NetworkMode=%s but "
-                    "docker_network=false requests an air-gapped "
-                    "container — removing it and starting fresh (task=%s, profile=%s).",
-                    container_id[:12], actual_mode or "unknown", task_label, profile_name)
-                try:
-                    run_capture([self._docker_exe, "rm", "-f", container_id], timeout=30)
-                except (subprocess.TimeoutExpired, OSError) as e:
-                    logger.warning("Failed to remove mismatched container %s: %s", container_id[:12], e)
-                return False
+        actual_mode = self._container_network_mode(container_id)
+        network_matches = actual_mode not in {None, "none"} if network else actual_mode == "none"
+        if not network_matches:
+            context = (
+                f"NetworkMode={actual_mode or 'unknown'} does not satisfy "
+                f"docker_network={'true' if network else 'false'} "
+                f"(task={task_label}, profile={profile_name})"
+            )
+            if state.lower() not in {"created", "exited", "dead"}:
+                message = (
+                    f"Refusing to remove {state or 'unknown-state'} Docker container "
+                    f"{container_id[:12]} after a configuration change: {context}. "
+                    "Stop it after its background work finishes, then retry."
+                )
+                logger.error(message)
+                raise RuntimeError(message)
+            try:
+                removed = run_capture([self._docker_exe, "rm", container_id], timeout=30)
+            except (subprocess.TimeoutExpired, OSError) as e:
+                raise RuntimeError(f"could not remove Docker container {container_id[:12]}: {e}") from e
+            if removed.returncode != 0:
+                raise RuntimeError(f"could not remove Docker container {container_id[:12]}: {removed.stderr.strip()}")
+            logger.info("Removed Docker container %s before recreation: %s", container_id[:12], context)
+            return False
 
         if state != "running":
             err = self._start_container(container_id)
@@ -1414,7 +1424,7 @@ class DockerEnvironment(BaseEnvironment):
 
     def _container_network_mode(self, container_id: str) -> Optional[str]:
         """``HostConfig.NetworkMode`` of a container, or ``None`` when inspection fails (callers
-        treat ``None`` as a mismatch under lockdown, so a failed inspect fails closed)."""
+        treat ``None`` as a mismatch, so a failed inspect cannot preserve the old network posture)."""
         result = _docker_query(
             [self._docker_exe, "inspect", "--format", "{{.HostConfig.NetworkMode}}", container_id], timeout=10,
             fail="docker inspect NetworkMode failed: %s", nonzero="docker inspect NetworkMode returned %d: %s")
