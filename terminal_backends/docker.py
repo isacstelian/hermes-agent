@@ -1488,9 +1488,7 @@ class DockerEnvironment(BaseEnvironment):
         sandbox_mounts = list(getattr(self, "_sandbox_mounts", []))
 
         if not force_remove and self._persist_across_processes:
-            # Drop the in-process handle so a fresh __init__ re-probes via
-            # labels instead of reusing a stale Python reference.
-            self._container_id = None
+            # Shared borrowers and artifact handles retain the live container identity.
             # The host user may run what the container left before it is reattached.
             self._start_teardown(lambda: strip_sandbox_privileges(docker_exe, container_id), log_id)
             return

@@ -26,6 +26,80 @@ from terminal_backends.teardown_scope import owner_scope, wait_for_finalizers
 logger = logging.getLogger("tools.terminal_tool")
 
 
+class EnvironmentLease:
+    """Keep a task environment alive while artifacts are being staged."""
+
+    def __init__(self, task_id: str, requested_task_id: Optional[str] = None):
+        self.task_id = task_id
+        self.requested_task_id = requested_task_id or task_id
+        self._released = False
+
+    @property
+    def generation(self) -> int:
+        from tools.terminal_tool import _env_lock, _environment_generations
+        with _env_lock:
+            return _environment_generations.get(self.task_id, 0)
+
+    def release(self) -> None:
+        from tools.terminal_tool import _env_lock, _environment_leases, _pending_environment_cleanup
+        if self._released:
+            return
+        self._released = True
+        cleanup_requested = False
+        force_remove = False
+        with _env_lock:
+            remaining = max(0, _environment_leases.get(self.task_id, 0) - 1)
+            if remaining:
+                _environment_leases[self.task_id] = remaining
+            else:
+                _environment_leases.pop(self.task_id, None)
+                if self.task_id in _pending_environment_cleanup:
+                    cleanup_requested = True
+                    force_remove = _pending_environment_cleanup.pop(self.task_id)
+        if cleanup_requested:
+            env = _unregister_env(self.task_id, force_remove=force_remove)
+            if env is not None:
+                _clear_file_ops_cache(self.task_id)
+                _teardown_env(env, self.task_id, force_remove=force_remove)
+
+
+def acquire_environment_lease(task_id: str) -> EnvironmentLease:
+    """Acquire a lease before lazy creation so cleanup cannot race delivery."""
+    from tools.terminal_tool import (_env_lock, _environment_leases, _environment_generations,
+                                     _active_environments, _last_activity, _resolve_container_task_id)
+    lookup = _resolve_container_task_id(task_id)
+    with _env_lock:
+        _environment_leases[lookup] = _environment_leases.get(lookup, 0) + 1
+    return EnvironmentLease(lookup, requested_task_id=task_id)
+
+
+def _register_active_environment_locked(task_id: str, env: Any) -> int:
+    from tools.terminal_tool import (_env_lock, _environment_leases, _environment_generations,
+                                     _active_environments, _last_activity, _resolve_container_task_id)
+    generation = _environment_generations.get(task_id, 0) + 1
+    _environment_generations[task_id] = generation
+    _active_environments[task_id] = env
+    _last_activity[task_id] = time.time()
+    return generation
+
+
+def register_active_environment(task_id: str, env: Any) -> int:
+    """Register *env* and return its monotonically increasing generation."""
+    from tools.terminal_tool import (_env_lock, _environment_leases, _environment_generations,
+                                     _active_environments, _last_activity, _resolve_container_task_id)
+    lookup = _resolve_container_task_id(task_id)
+    with _env_lock:
+        return _register_active_environment_locked(lookup, env)
+
+
+def get_environment_generation(task_id: str) -> int:
+    from tools.terminal_tool import (_env_lock, _environment_leases, _environment_generations,
+                                     _active_environments, _last_activity, _resolve_container_task_id)
+    lookup = _resolve_container_task_id(task_id)
+    with _env_lock:
+        return _environment_generations.get(lookup, 0)
+
+
 def _create_configured_env(
     config: dict[str, Any], env_type: str, *, image: str, cwd: str, timeout: int,
     task_id: str, host_cwd: Optional[str],
@@ -111,7 +185,7 @@ def _clear_file_ops_cache(task_id: str) -> None:
         pass
 
 
-def _unregister_env(task_id: str):
+def _unregister_env(task_id: str, *, force_remove: bool = False):
     """Pop *task_id* from the env cache, activity map and creation locks; return
     the env (or None). Callers run the (slow) teardown OUTSIDE the lock —
     Modal/Docker teardown can block 10-15s and would stall every concurrent
@@ -121,6 +195,12 @@ def _unregister_env(task_id: str):
         _last_activity,
     )
     with _env_lock:
+        from tools.terminal_tool import _environment_leases, _pending_environment_cleanup
+        if _environment_leases.get(task_id, 0):
+            _pending_environment_cleanup[task_id] = bool(
+                force_remove or _pending_environment_cleanup.get(task_id, False))
+            return None
+        _pending_environment_cleanup.pop(task_id, None)
         env = _active_environments.pop(task_id, None)
         _last_activity.pop(task_id, None)
     with _creation_locks_lock:
@@ -183,6 +263,11 @@ def _cleanup_inactive_envs(lifetime_seconds: int = 300):
         # A key with a foreground call in flight is busy, however old its stamp.
         stale = [t for t, last in list(_last_activity.items())
                  if current_time - last > lifetime_seconds and t not in _calls_in_flight]
+        from tools.terminal_tool import _environment_leases, _pending_environment_cleanup
+        for key in stale:
+            if _environment_leases.get(key, 0):
+                _pending_environment_cleanup.setdefault(key, False)
+        stale = [key for key in stale if not _environment_leases.get(key, 0)]
         envs_to_stop = [(t, _active_environments.pop(t, None)) for t in stale]
         for t in stale:
             _last_activity.pop(t, None)
@@ -292,8 +377,7 @@ def ensure_task_env(task_id: Optional[str] = None):
             return None
 
         with _env_lock:
-            _active_environments[effective_task_id] = new_env
-            _last_activity[effective_task_id] = time.time()
+            _register_active_environment_locked(effective_task_id, new_env)
         logger.info(
             "%s environment lazily initialized for task %s",
             env_type, effective_task_id[:8],
@@ -375,7 +459,16 @@ def cleanup_vm(task_id: str, *, force_remove: bool = False):
         if not force_remove:
             return
         task_id = sandbox
-    env = _unregister_env(task_id)
+    from tools.terminal_tool import _resolve_container_task_id, _resolve_container_alias, _get_env_config
+    from terminal_backends.config import _is_container_backend
+    requested = task_id or "default"
+    task_id = _resolve_container_task_id(task_id)
+    if not force_remove and requested != task_id:
+        config = _get_env_config()
+        if (_resolve_container_alias(requested) != requested
+                or (_is_container_backend(config["env_type"]) and config.get("container_persistent", True))):
+            return
+    env = _unregister_env(task_id, force_remove=force_remove)
     _clear_file_ops_cache(task_id)
     if env is None:
         return

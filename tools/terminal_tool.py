@@ -40,6 +40,8 @@ def _redact_terminal_error_text(value: Any) -> str:
 
 from tools.registry import tool_error
 from terminal_backends.lifecycle import (
+    EnvironmentLease, acquire_environment_lease, register_active_environment,
+    _register_active_environment_locked, get_environment_generation,
     _call_in_flight, _cleanup_inactive_envs, _create_configured_env,
     _evict_environment_for_task, cleanup_all_environments, drain_teardown_workers, ensure_task_env,
 )
@@ -190,6 +192,9 @@ TERMINAL_EXECUTE_CODE_HINT = "; for several files or counts, call them in parall
 _active_environments: dict[str, Any] = {}
 _last_activity: dict[str, float] = {}
 _env_lock = threading.Lock()
+_environment_generations: dict[str, int] = {}
+_environment_leases: dict[str, int] = {}
+_pending_environment_cleanup: dict[str, bool] = {}
 _creation_locks: dict[str, threading.Lock] = {}  # Per-task locks for sandbox creation
 _creation_locks_lock = threading.Lock()  # Protects _creation_locks dict itself
 _calls_in_flight: dict[str, int] = {}  # Foreground calls running per env key; the reaper skips these
@@ -1404,7 +1409,7 @@ def _acquire_env(plan: _ExecPlan, task_id: Optional[str]) -> Any:
             ))
 
         with _env_lock:
-            _active_environments[eff] = new_env
+            _register_active_environment_locked(eff, new_env)
             _last_activity[eff] = time.time()
         logger.info("%s environment ready for task %s", env_type, eff[:8])
         return new_env
