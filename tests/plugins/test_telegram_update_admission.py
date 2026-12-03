@@ -169,7 +169,7 @@ async def test_replay_is_admitted_once_before_dispatch(monkeypatch, tmp_path, ki
     monkeypatch.setattr("plugins.platforms.telegram.adapter.cache_image_from_bytes_async", AsyncMock(return_value=str(tmp_path / "photo.png")))
     async with connected(monkeypatch, extra={"observe_unmentioned_group_messages": True, "require_mention": True,
                                             "allowed_chats": ["42"], "group_allowed_chats": ["42"]}) as (adapter, app, delivered):
-        monkeypatch.setattr(adapter._bot, "get_file", download)
+        monkeypatch.setattr(type(adapter._bot), "get_file", download)
         observer = adapter._platform_event_handler = AsyncMock()
         adapter._media_batch_delay_seconds = adapter.MEDIA_GROUP_WAIT_SECONDS = 0.01
         if mode == "observe":
@@ -782,7 +782,7 @@ async def test_only_pre_handoff_failure_reopens_admission(monkeypatch, tmp_path,
             # Every retry still runs (3 fetches), just without the production 2 s / 5 s backoff,
             # so the warning reply is reached inside the 2 s entry wait below.
             monkeypatch.setattr(telegram_media_fetch, "FETCH_RETRY_DELAYS", (0.0, 0.0))
-            monkeypatch.setattr(adapter._bot, "get_file", AsyncMock(side_effect=OSError("download unavailable")))
+            monkeypatch.setattr(type(adapter._bot), "get_file", AsyncMock(side_effect=OSError("download unavailable")))
             monkeypatch.setattr(Message, "reply_text", effect_then_fail)
         first = asyncio.create_task(app.process_update(update(app.bot, **args)))
         await asyncio.wait_for(entered.wait(), 2)
