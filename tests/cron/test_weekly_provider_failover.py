@@ -128,3 +128,29 @@ def test_weekly_cron_recovers_or_dispatches_once(tmp_path, monkeypatch, statuses
         server.shutdown()
         server.server_close()
         worker.join(timeout=2)
+
+
+@pytest.mark.parametrize("selected", [True, False])
+def test_weekly_script_marker_reaches_child_only_when_selected(tmp_path, monkeypatch, selected):
+    from cron import scheduler_script
+    from hermes_cli.fallback_config import WEEKLY_SCRIPT_ENV
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv(WEEKLY_SCRIPT_ENV, raising=False)
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    script = scripts / "probe.py"
+    script.write_text(
+        "import os\nprint(os.environ.get('_HERMES_WEEKLY_CRON_CHAT', 'absent'))\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(scheduler, "load_config", lambda: {
+        "cron": {"weekly_provider_failover": {
+            "providers": [{"provider": "custom", "model": "fallback"}],
+            "chat_script_job_ids": ["selected"],
+        }},
+    })
+    job = {"id": "selected" if selected else "ordinary", "no_agent": True,
+           "schedule": {"kind": "cron", "expr": "0 9 * * 1"}}
+    assert scheduler_script._run_job_script_with_claim_heartbeat(job, str(script)) == (
+        True, "1" if selected else "absent")

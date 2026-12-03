@@ -38,7 +38,7 @@ def main() -> int:
     result = subprocess.run(
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "agent-linux", remote],
         input=line, text=True, capture_output=True, timeout=15,
-    )
+    check=False, )
     if result.returncode != 0 or not result.stdout.startswith("noted: "):
         return 1
     return 0
