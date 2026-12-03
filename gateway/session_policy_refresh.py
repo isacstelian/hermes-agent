@@ -269,13 +269,18 @@ def drop_session_terminal(authority, ref):
     Its recorded cwd (keyed by its route or task id) goes too: it wins over the new binding's directory."""
     from gateway.session_authorities import owner_scope
     from gateway.session_persistence import authority_persistence
-    from tools.terminal_tool import _qualify_task_key, clear_session_cwd
+    from tools.terminal_tool import (_qualify_task_key, clear_session_cwd,
+                                     _active_environments, _environment_leases, _env_lock)
     from terminal_backends.lifecycle import cleanup_vm
     ids = {ref.session_id, authority_persistence(authority).bindings.receipt(ref.session_id).current_target}
     route = authority.sessions[ref.session_id].route
     from gateway.session_policy import unbind_turn_workspace
     with owner_scope(authority):
         keys = {_qualify_task_key(key) for key in (f'session:{route}', *ids)}
+        # A binding refresh retires only this session's exact cached keys; resolving an
+        # absent old id could otherwise borrow and tear down the profile's shared env.
+        with _env_lock:
+            keys.intersection_update(_active_environments.keys() | _environment_leases.keys())
         for key in (route, *ids):
             # The turn's workspace binding goes with them: it wins over the new binding's cwd too.
             unbind_turn_workspace(key)

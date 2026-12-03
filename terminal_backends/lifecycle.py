@@ -19,7 +19,7 @@ from terminal_backends.backends import (
     _local_config_from_config,
     _ssh_config_from_config,
 )
-from terminal_backends.config import _quiet, _is_container_backend
+from terminal_backends.config import _quiet, _is_container_backend, _is_container_backend
 from terminal_backends.teardown_scope import owner_scope, wait_for_finalizers
 
 # Log-record parity with the origin module.
@@ -458,13 +458,17 @@ def cleanup_vm(task_id: str, *, force_remove: bool = False):
             return
         task_id = sandbox
     from tools.terminal_tool import (  # health: allow PLC0415 -- terminal_tool owns the registry and imports lifecycle
-        _resolve_container_task_id, _active_environments, _environment_leases, _env_lock)
+        _resolve_container_task_id, _resolve_container_alias, _get_env_config,
+        _active_environments, _environment_leases, _env_lock)
     requested = task_id or "default"
     with _env_lock:
         owns_exact = requested in _active_environments or requested in _environment_leases
     task_id = requested if owns_exact else _resolve_container_task_id(task_id)
     if not force_remove and requested != task_id:
-        return
+        config = _get_env_config()
+        if (_resolve_container_alias(requested) != requested
+                or (_is_container_backend(config["env_type"]) and config.get("container_persistent", True))):
+            return
     env = _unregister_env(task_id, force_remove=force_remove)
     _clear_file_ops_cache(task_id)
     if env is None:
