@@ -19,7 +19,7 @@ _firecrawl_client = _firecrawl_client_config = _parallel_client = _async_paralle
 from plugins.web.firecrawl.provider import _is_tool_gateway_ready, check_firecrawl_api_key
 from tools.debug_helpers import DebugSession
 from tools.tool_backend_helpers import NOUS_MANAGED_PROVIDER, read_selection, selection_exists
-from utils.url_safety import async_is_safe_url
+from utils.url_safety import async_is_safe_url, capture_dns_failures
 from tools.web_tools_rescue import _managed_search_fallback, _rescue_eligible, _rescue_search
 from tools.web_tools_truncate import _effective_char_limit, _trim_results, _truncate_results, convert_base64_images_to_links
 from tools.web_tools_extract import (
@@ -414,13 +414,18 @@ async def web_extract_tool(urls: list[Any], format: str | None = None, char_limi
         # SSRF protection — filter private/internal URLs before any backend.
         safe_urls, safe_indices, ssrf_blocked = [], [], {}
         for index, url in zip(normalized_indices, normalized_urls):
-            if await async_is_safe_url(url):
+            with capture_dns_failures() as dns_failures:
+                safe = await async_is_safe_url(url)
+            if safe:
                 safe_urls.append(url)
                 safe_indices.append(index)
             else:
-                ssrf_blocked[index] = _result_entry(
-                    url, "Blocked: URL targets a private or internal network address"
-                )
+                error = "Blocked: URL targets a private or internal network address"
+                if dns_failures:
+                    error = (f"DNS lookup failed for {dns_failures[0]} on the agent host, "
+                             "so the page was not fetched. Retry later or use web_search, "
+                             "and report a DNS problem on the agent host if it persists.")
+                ssrf_blocked[index] = _result_entry(url, error)
 
         results = []
         if safe_urls:

@@ -17,6 +17,8 @@ import socket
 import asyncio
 import re
 from contextlib import contextmanager
+from contextvars import ContextVar
+from contextlib import contextmanager
 from typing import Any, Optional
 from urllib.parse import quote, unquote, urljoin, urlparse, urlsplit, urlunsplit
 
@@ -427,6 +429,20 @@ def _resolved_ip_block_reason(ip: _IPAddress, allow_private: bool) -> Optional[s
     return None
 
 
+_dns_failures: ContextVar[list[str] | None] = ContextVar("_dns_failures", default=None)
+
+
+@contextmanager
+def capture_dns_failures():
+    """Collect lookup failures across async_is_safe_url's copied thread context."""
+    failures: list[str] = []
+    token = _dns_failures.set(failures)
+    try:
+        yield failures
+    finally:
+        _dns_failures.reset(token)
+
+
 def is_safe_url(url: str) -> bool:
     """True if the URL target is not a private/internal address. Resolves the hostname and checks
     every answer; fails closed on DNS errors, unexpected exceptions and URLs whose authority other
@@ -466,6 +482,8 @@ def is_safe_url(url: str) -> bool:
                     hostname)
                 return True
             logger.warning("Blocked request — DNS resolution failed for: %s", hostname)
+            if _parse_ip(hostname) is None and (failures := _dns_failures.get()) is not None:
+                failures.append(hostname)
             return False
         for raw, ip_str, ip in _iter_resolved_ips(addr_info):
             if ip is None:
