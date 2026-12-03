@@ -288,7 +288,7 @@ class PluginDispatchMixin:
             return []
         # Gateway platform events define event-local envelopes; a bus-wide version here would turn
         # unrelated adapter payloads into one monolithic compatibility contract.
-        if hook_name != "gateway_platform_event":
+        if hook_name not in {"gateway_platform_event", "gateway_message_delivered"}:
             kwargs.setdefault("telemetry_schema_version", OBSERVER_SCHEMA_VERSION)
         return self._run_hook_callbacks(hook_name, self._hooks.get(hook_name, []), kwargs)
 
@@ -622,7 +622,7 @@ class PluginDispatchMixin:
         (the coroutine is cancelled, not abandoned); a timed-out ``pre_tool_call`` fails closed.
         """
         from hermes_cli.plugins import _resolve_hook_callback_timeout
-        if hook_name != "gateway_platform_event":
+        if hook_name not in {"gateway_platform_event", "gateway_message_delivered"}:
             kwargs.setdefault("telemetry_schema_version", OBSERVER_SCHEMA_VERSION)
         results: list[Any] = []
         timeout = _resolve_hook_callback_timeout()

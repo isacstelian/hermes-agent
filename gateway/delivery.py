@@ -36,6 +36,49 @@ def _is_silence_narration(content: Optional[str]) -> bool:
     return bool(stripped) and len(stripped) <= 64 and bool(_SILENCE_NARRATION.match(stripped))
 
 
+def _apply_gateway_message_before_send(
+    target: "DeliveryTarget",
+    content: str,
+    metadata: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Apply plugin-owned metadata to an outbound Telegram delivery.
+
+    The hook is deliberately narrow: plugins can provide only the neutral
+    ``telegram_inline_keyboard`` value consumed by the Telegram adapter. A
+    broken plugin or malformed directive leaves the normal delivery unchanged.
+    """
+    if target.platform != Platform.TELEGRAM:
+        return metadata
+    eligible = bool(metadata.get("routine_feedback_eligible"))
+    if not eligible:
+        return metadata
+    try:
+        from hermes_cli.plugins import has_hook, invoke_hook
+
+        if not has_hook("gateway_message_before_send"):
+            return metadata
+        results = invoke_hook(
+            "gateway_message_before_send",
+            source=metadata.get("source"),
+            execution_id=metadata.get("execution_id"),
+            job_id=metadata.get("job_id"),
+            routine_feedback_eligible=eligible,
+            platform=target.platform.value,
+            chat_id=str(target.chat_id),
+            thread_id=metadata.get("thread_id") or target.thread_id,
+        )
+        for result in results:
+            if not eligible or not isinstance(result, dict):
+                continue
+            keyboard = result.get("telegram_inline_keyboard")
+            if keyboard is not None:
+                metadata["telegram_inline_keyboard"] = keyboard
+                break
+    except Exception:
+        logger.debug("gateway_message_before_send hook failed", exc_info=True)
+    return metadata
+
+
 class PartialDeliveryError(RuntimeError):
     """A split send failed after earlier chunks were delivered (``raw_response["partial_overflow"]``).
     Callers must not fall back to re-sending the whole payload: the recipient already has the head."""
@@ -332,7 +375,7 @@ class DeliveryRouter:
                            target.platform.value, target.chat_id, len(content))
             return {"success": True, "filtered": "silence_narration", "delivered": False}
 
-        send_metadata = dict(metadata or {})
+        send_metadata = _apply_gateway_message_before_send(target, content, dict(metadata or {}))
         home = self.config.get_home_channel(target.platform) if transport.is_relay else None
         if home is not None and home.chat_id == target.chat_id:
             send_metadata.update({k: v for k, v in (("user_id", home.user_id), ("scope_id", home.scope_id)) if v})

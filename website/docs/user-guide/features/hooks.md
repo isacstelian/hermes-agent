@@ -2392,3 +2392,13 @@ Because `delivery_id` and `timestamp` live **inside the signed body**, a verifie
 - **No consent prompt.** Outbound targets execute no code on your machine — they receive data at a URL you configured. `HERMES_SAFE_MODE=1` still skips registration, same as plugins and shell hooks. Note that payloads include tool inputs and event metadata, so only point targets at endpoints you trust, and prefer `https://`.
 
 `hermes hooks list` shows configured outbound targets alongside shell hooks, including whether each target is signed.
+
+
+Magic routine feedback hooks: Python plugins can declare `requires_hooks` in their manifest
+and call `ctx.supports_hook(name)`. Unsupported required hooks prevent loading. Successful
+agent cron output emits `gateway_message_before_send` with `routine_feedback_eligible: true`;
+plugins may return `telegram_inline_keyboard`. Confirmed Telegram delivery emits
+`gateway_message_delivered` with job/execution/chat/thread/message IDs, without text.
+Authorized unmatched button taps emit `telegram_callback_query`; a plugin can answer,
+edit the text, clear the keyboard, or replace it. Native approval/update buttons retain
+their handlers. The two directive hooks are Python-only.

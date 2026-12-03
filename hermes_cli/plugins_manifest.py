@@ -31,7 +31,7 @@ _VALID_PLUGIN_KINDS: set[str] = {"standalone", "backend", "exclusive", "platform
 # and continue loading. ``capabilities``/``emits``/``listens``/``hermes``/``depends`` are reserved.
 # ── Manifest v2 (#64165) parsing helpers ──────────────────────────────────
 _KNOWN_MANIFEST_FIELDS: set[str] = {
-    "name", "version", "description", "author", "requires_env", "provides_tools", "provides_hooks",
+    "name", "version", "description", "author", "requires_env", "requires_hooks", "provides_tools", "provides_hooks",
     "kind", "hooks", "label", "optional_env", "platforms", "external_dependencies",
     "pip_dependencies", "provides_browser_providers", "provides_web_providers",
     "manifest_version", "api_version", "requires_plugins", "python_dependencies", "config_schema",
@@ -367,6 +367,7 @@ class PluginManifest:
     description: str = ""
     author: str = ""
     requires_env: list[str | dict[str, Any]] = field(default_factory=list)
+    requires_hooks: list[str] = field(default_factory=list)
     optional_env: list[str | dict[str, Any]] = field(default_factory=list)
     provides_tools: list[str] = field(default_factory=list)
     provides_hooks: list[str] = field(default_factory=list)
@@ -579,6 +580,7 @@ def parse_manifest_file(
             name=name, version=str(data.get("version", "")),
             description=data.get("description", ""), author=_display_author(data.get("author", "")),
             requires_env=_env_name_list(data.get("requires_env")),
+            requires_hooks=[hook for hook in data.get("requires_hooks", []) if isinstance(hook, str)] if isinstance(data.get("requires_hooks", []), list) else [],
             optional_env=_env_name_list(data.get("optional_env")),
             provides_tools=data.get("provides_tools", []),
             # ``hooks:`` is the spelling the bundled manifests carried for months; external copies of it

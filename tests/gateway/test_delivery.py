@@ -1,3 +1,4 @@
+from unittest.mock import MagicMock
 """Tests for the delivery routing module."""
 
 from pathlib import Path
@@ -453,3 +454,81 @@ async def test_relay_fronted_telegram_target_receives_payload_above_its_own_limi
     saved_files = list(tmp_path.glob("cron/output/cron-2_*.txt"))
     assert len(saved_files) == 1
     assert saved_files[0].read_text(encoding="utf-8") == content
+
+
+@pytest.mark.asyncio
+async def test_gateway_message_before_send_adds_plugin_keyboard(tmp_path, monkeypatch):
+    monkeypatch.setattr("gateway.delivery.get_hermes_home", lambda: tmp_path)
+    adapter = RecordingAdapter()
+    router = DeliveryRouter(GatewayConfig(), adapters={Platform.TELEGRAM: adapter})
+    target = DeliveryTarget.parse("telegram:-100123:42")
+    calls = []
+
+    monkeypatch.setattr(
+        "hermes_cli.plugins.has_hook",
+        lambda name: name == "gateway_message_before_send",
+    )
+    monkeypatch.setattr(
+        "hermes_cli.plugins.invoke_hook",
+        lambda name, **kwargs: calls.append((name, kwargs)) or [
+            {
+                "telegram_inline_keyboard": [[
+                    {"text": "👍", "callback_data": "rf:up:exec-1"},
+                    {"text": "👎", "callback_data": "rf:down:exec-1"},
+                ]]
+            }
+        ],
+    )
+
+    await router._deliver_to_platform(
+        target,
+        "hello",
+        metadata={
+            "source": "cron",
+            "execution_id": "exec-1",
+            "job_id": "job-1",
+            "routine_feedback_eligible": True,
+        },
+    )
+
+    assert calls == [(
+        "gateway_message_before_send",
+        {
+            "source": "cron",
+            "execution_id": "exec-1",
+            "job_id": "job-1",
+            "routine_feedback_eligible": True,
+            "platform": "telegram",
+            "chat_id": "-100123",
+            "thread_id": "42",
+        },
+    )]
+    assert adapter.calls[0]["metadata"]["telegram_inline_keyboard"][0][0]["text"] == "👍"
+
+
+@pytest.mark.asyncio
+async def test_gateway_message_before_send_ignores_ineligible_keyboard(monkeypatch):
+    adapter = RecordingAdapter()
+    router = DeliveryRouter(GatewayConfig(), adapters={Platform.TELEGRAM: adapter})
+    target = DeliveryTarget.parse("telegram:12345")
+    monkeypatch.setattr(
+        "hermes_cli.plugins.has_hook",
+        lambda name: name == "gateway_message_before_send",
+    )
+    invoke = MagicMock(return_value=[{
+        "telegram_inline_keyboard": [[
+            {"text": "👍", "callback_data": "rf:up:exec-1"},
+        ]]
+    }])
+    monkeypatch.setattr("hermes_cli.plugins.invoke_hook", invoke)
+
+    await router._deliver_to_platform(
+        target,
+        "normal Telegram message",
+        metadata={"source": "gateway", "routine_feedback_eligible": False},
+    )
+
+    assert "telegram_inline_keyboard" not in (adapter.calls[0]["metadata"] or {})
+    invoke.assert_not_called()
+
+

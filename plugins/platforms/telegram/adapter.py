@@ -143,6 +143,7 @@ import sys
 
 from functools import cached_property
 from plugins.platforms.telegram.trusted_groups import TrustedGroups
+from plugins.platforms.telegram.feedback import _build_inline_keyboard, _handle_plugin_callback_query
 from plugins.platforms.telegram.media_retry import MediaRetryMixin, DeferredMedia, retry_dispatch, fetch_current_media
 from gateway.telegram_bot_guard import initialize_guard, guarded_send, _bot_loop_guard_startup_ready
 
@@ -1237,7 +1238,7 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
             and self._rich_content_ok(content))
 
     def _should_attempt_rich(self, content: str, metadata: Optional[dict[str, Any]] = None) -> bool:
-        return bool(not (metadata or {}).get("expect_edits") and self._rich_eligible(content))
+        return bool(not (metadata or {}).get("expect_edits") and _build_inline_keyboard((metadata or {}).get("telegram_inline_keyboard")) is None and self._rich_eligible(content))
 
     def prefers_fresh_final_streaming(self, content: str, metadata: Optional[dict[str, Any]] = None) -> bool:
         """Replace a streamed preview with a fresh rich final — DM topics only. Root DMs stay off (a live
@@ -3260,6 +3261,8 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
                 send_kwargs = {
                     "chat_id": normalize_telegram_chat_id(chat_id), "reply_to_message_id": reply_to_id, **thread_kwargs,
                     **self._link_preview_kwargs(), **self._notification_kwargs(metadata)}
+                if index == 0 and (markup := _build_inline_keyboard((metadata or {}).get("telegram_inline_keyboard"))) is not None:
+                    send_kwargs["reply_markup"] = markup
                 return await self._send_chunk_markdown_or_plain(chunk, send_kwargs), used_thread_fallback
             except _NetErr as send_err:
                 # BadRequest subclasses NetworkError in PTB but is permanent; handle specific cases.
@@ -4356,6 +4359,11 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
             if data.startswith(prefix):
                 await handler(query, data, cb)
                 return
+        if await _handle_plugin_callback_query(
+                self, query, data, chat_id=getattr(query.message, "chat_id", None),
+                chat_type=getattr(getattr(query.message, "chat", None), "type", None),
+                thread_id=getattr(query.message, "message_thread_id", None), user_id=getattr(query.from_user, "id", None)):
+            return
         logger.debug("[%s] unhandled callback query (data=%r)", self.name, data[:64])
         await answer_callback(query)  # no handler owns it (stale build, data-less game tap): ack anyway or it spins (#78788)
 

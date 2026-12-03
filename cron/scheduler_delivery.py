@@ -1343,6 +1343,8 @@ def _live_send_text(
     from agent.async_utils import safe_schedule_threadsafe
     from gateway.delivery import DeliveryRouter, DeliveryTarget, PartialDeliveryError
     job = t.job
+    if job.get("_gateway_message_delivered_hook"):
+        route_metadata.update(source="cron", execution_id=job.get("execution_id"), routine_feedback_eligible=True)
     router = DeliveryRouter(t.config, t.target_adapters)
     route_target = DeliveryTarget(
         platform=t.platform, chat_id=str(t.chat_id), thread_id=route_thread_id, is_explicit=True)
@@ -1440,6 +1442,10 @@ def _live_send_text(
             f"configured thread_id {requested_thread_id} for "
             f"{t.where} was not found; delivered without thread_id",
             delivery_errors)
+    if job.get("_gateway_message_delivered_hook"):
+        _emit_gateway_message_delivered(job, platform=t.platform_name, chat_id=t.chat_id,
+                                        thread_id=None if (send_raw_response or {}).get("thread_fallback") else route_thread_id,
+                                        message_id=delivered_message_id)
     return True, False, delivered_message_id
 
 
@@ -1656,6 +1662,10 @@ def _deliver_standalone(
         logger.error("Job '%s': %s", job["id"], msg)
         delivery_errors.append(msg)
     logger.info("Job '%s': delivered to %s:%s", job["id"], t.platform_name, t.chat_id)
+    if job.get("_gateway_message_delivered_hook"):
+        _emit_gateway_message_delivered(job, platform=t.platform_name, chat_id=t.chat_id,
+                                        thread_id=None if result.get("thread_fallback") else t.thread_id,
+                                        message_id=result.get("message_id"))
     record_cron_delivery(t.platform_name, t.chat_id, content.strip(), result)  # replies to ANY chunk framed
     # Thread seeding only happens on the live lane, so no thread_seeded gate applies here.
     _maybe_mirror_cron_delivery(
@@ -1997,3 +2007,39 @@ from cron import scheduler_script as _script
 from cron.scheduler_delivery_standalone import (
     _queue_for_live_reconnect, _standalone_send)
 from cron import scheduler_delivery_unloaded as _unloaded
+
+
+def _emit_gateway_message_delivered(
+    job: dict,
+    *,
+    platform: str,
+    chat_id: Any,
+    thread_id: Any,
+    message_id: Any,
+) -> None:
+    '''Emit the confirmed Telegram cron-delivery observer, best-effort.'''
+    platform = str(platform).lower()
+    if platform != "telegram" or message_id in (None, ""):
+        return
+    try:
+        from hermes_cli.plugins import has_hook, invoke_hook
+        if not has_hook("gateway_message_delivered"):
+            return
+        execution_id = job.get("execution_id")
+        job_id = job.get("id")
+        if not execution_id or not job_id or chat_id is None:
+            return
+        invoke_hook(
+            "gateway_message_delivered",
+            source="cron",
+            execution_id=str(execution_id),
+            job_id=str(job_id),
+            platform=platform,
+            chat_id=str(chat_id),
+            thread_id=str(thread_id) if thread_id is not None else None,
+            message_id=str(message_id),
+        )
+    except Exception:
+        logger.debug("gateway_message_delivered hook failed", exc_info=True)
+
+

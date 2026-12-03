@@ -614,6 +614,12 @@ class PluginLoaderMixin:
             "Loading plugin '%s' (source=%s, kind=%s, path=%s)",
             plugin_key, manifest.source, manifest.kind, manifest.path,
         )
+        from hermes_cli.plugins import VALID_HOOKS
+        if missing_hooks := sorted(set(manifest.requires_hooks) - VALID_HOOKS):
+            loaded.error = "requires unsupported hook(s): " + ", ".join(missing_hooks)
+            self._plugins[plugin_key] = loaded
+            logger.warning("Plugin requires unsupported hook(s): %s", ", ".join(missing_hooks))
+            return
         if manifest.portable:
             self._load_portable_plugin(manifest, loaded)
             return

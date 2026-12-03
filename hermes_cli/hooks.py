@@ -100,6 +100,9 @@ def _mtime_drift(shell_hooks, spec, entry) -> tuple[bool | None, str, str]:
 # agent.shell_hooks.run_once() -> the same _serialize_payload() production uses, so the
 # stdin a script sees under `hooks test` / `hooks doctor` has the runtime shape.
 _DEFAULT_PAYLOADS = {
+    "gateway_message_before_send": {"source": "cron", "execution_id": "test-execution", "job_id": "test-job", "platform": "telegram", "chat_id": "test-chat", "thread_id": "test-thread"},
+    "telegram_callback_query": {"data": "rf:up:test-execution", "chat_id": "test-chat", "thread_id": "test-thread", "message_id": "test-message", "user_id": "test-user"},
+
     "pre_tool_call": {
         "tool_name": "terminal", "args": {"command": "echo hello"},
         "session_id": "test-session", "task_id": "test-task", "tool_call_id": "test-call",
