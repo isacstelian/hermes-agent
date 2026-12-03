@@ -457,9 +457,13 @@ def cleanup_vm(task_id: str, *, force_remove: bool = False):
         if not force_remove:
             return
         task_id = sandbox
-    from tools.terminal_tool import _resolve_container_task_id, _resolve_container_alias, _get_env_config  # health: allow PLC0415 -- terminal_tool owns the registry and imports lifecycle
+    from tools.terminal_tool import (  # health: allow PLC0415 -- terminal_tool owns the registry and imports lifecycle
+        _resolve_container_task_id, _resolve_container_alias, _get_env_config,
+        _active_environments, _environment_leases, _env_lock)
     requested = task_id or "default"
-    task_id = _resolve_container_task_id(task_id)
+    with _env_lock:
+        owns_exact = requested in _active_environments or requested in _environment_leases
+    task_id = requested if owns_exact else _resolve_container_task_id(task_id)
     if not force_remove and requested != task_id:
         config = _get_env_config()
         if (_resolve_container_alias(requested) != requested
