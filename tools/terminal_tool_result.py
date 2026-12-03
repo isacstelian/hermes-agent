@@ -4,6 +4,7 @@ notes/hints, spill redaction, verification evidence) + exit-code tables. Lazy
 ``tools.terminal_tool`` lookups keep the origin's monkeypatch points authoritative.
 """
 
+from terminal_backends.credential_files import to_agent_visible_cache_path
 import json
 import logging
 import os
@@ -200,7 +201,6 @@ def _redact_spill_file(path, total_chars, command) -> list[tuple[str, Any]]:
         with _quiet("spill unlink"):
             Path(path).unlink()
         return []
-    from terminal_backends.credential_files import to_agent_visible_cache_path
     path = to_agent_visible_cache_path(path)
     note = ("Output exceeded the capture window (head+tail shown). "
             f"Full output ({total_chars:,} chars) saved to {path} — search it with "

@@ -9,6 +9,7 @@ crash-recovery wiring. Only the async lifecycle lives here; the child run is an 
 
 from __future__ import annotations
 
+from terminal_backends.credential_files import to_agent_visible_cache_path
 import collections
 import contextvars
 import logging
@@ -1035,7 +1036,6 @@ def completion_event(record: dict[str, Any], result: dict[str, Any], status: str
                                         for r in children]}
     dispatched_at = record.get("dispatched_at") or time.time()
     completed_at = record.get("completed_at") or time.time()
-    from terminal_backends.credential_files import to_agent_visible_cache_path
     if is_batch:
         payload = {
             "is_batch": True, "results": result.get("results") or [],

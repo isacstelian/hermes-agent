@@ -19,7 +19,7 @@ from terminal_backends.backends import (
     _local_config_from_config,
     _ssh_config_from_config,
 )
-from terminal_backends.config import _quiet
+from terminal_backends.config import _quiet, _is_container_backend
 from terminal_backends.teardown_scope import owner_scope, wait_for_finalizers
 
 # Log-record parity with the origin module.
@@ -36,12 +36,12 @@ class EnvironmentLease:
 
     @property
     def generation(self) -> int:
-        from tools.terminal_tool import _env_lock, _environment_generations
+        from tools.terminal_tool import _env_lock, _environment_generations  # health: allow PLC0415 -- terminal_tool owns the mutable registry; runtime lookup avoids its import cycle
         with _env_lock:
             return _environment_generations.get(self.task_id, 0)
 
     def release(self) -> None:
-        from tools.terminal_tool import _env_lock, _environment_leases, _pending_environment_cleanup
+        from tools.terminal_tool import _env_lock, _environment_leases, _pending_environment_cleanup  # health: allow PLC0415 -- terminal_tool owns the mutable registry; runtime lookup avoids its import cycle
         if self._released:
             return
         self._released = True
@@ -65,7 +65,7 @@ class EnvironmentLease:
 
 def acquire_environment_lease(task_id: str) -> EnvironmentLease:
     """Acquire a lease before lazy creation so cleanup cannot race delivery."""
-    from tools.terminal_tool import (_env_lock, _environment_leases, _environment_generations,
+    from tools.terminal_tool import (_env_lock, _environment_leases, _environment_generations,  # health: allow PLC0415 -- terminal_tool owns the mutable registry; runtime lookup avoids its import cycle
                                      _active_environments, _last_activity, _resolve_container_task_id)
     lookup = _resolve_container_task_id(task_id)
     with _env_lock:
@@ -74,7 +74,7 @@ def acquire_environment_lease(task_id: str) -> EnvironmentLease:
 
 
 def _register_active_environment_locked(task_id: str, env: Any) -> int:
-    from tools.terminal_tool import (_env_lock, _environment_leases, _environment_generations,
+    from tools.terminal_tool import (_env_lock, _environment_leases, _environment_generations,  # health: allow PLC0415 -- terminal_tool owns the mutable registry; runtime lookup avoids its import cycle
                                      _active_environments, _last_activity, _resolve_container_task_id)
     generation = _environment_generations.get(task_id, 0) + 1
     _environment_generations[task_id] = generation
@@ -85,7 +85,7 @@ def _register_active_environment_locked(task_id: str, env: Any) -> int:
 
 def register_active_environment(task_id: str, env: Any) -> int:
     """Register *env* and return its monotonically increasing generation."""
-    from tools.terminal_tool import (_env_lock, _environment_leases, _environment_generations,
+    from tools.terminal_tool import (_env_lock, _environment_leases, _environment_generations,  # health: allow PLC0415 -- terminal_tool owns the mutable registry; runtime lookup avoids its import cycle
                                      _active_environments, _last_activity, _resolve_container_task_id)
     lookup = _resolve_container_task_id(task_id)
     with _env_lock:
@@ -93,7 +93,7 @@ def register_active_environment(task_id: str, env: Any) -> int:
 
 
 def get_environment_generation(task_id: str) -> int:
-    from tools.terminal_tool import (_env_lock, _environment_leases, _environment_generations,
+    from tools.terminal_tool import (_env_lock, _environment_leases, _environment_generations,  # health: allow PLC0415 -- terminal_tool owns the mutable registry; runtime lookup avoids its import cycle
                                      _active_environments, _last_activity, _resolve_container_task_id)
     lookup = _resolve_container_task_id(task_id)
     with _env_lock:
@@ -107,7 +107,6 @@ def _create_configured_env(
     """``_create_environment`` with the ssh/local/container kwargs shaped from *config*
     (shared by the terminal tool, the file tools and the lazy :func:`ensure_task_env` bring-up)."""
     from terminal_backends.backends import _create_environment
-    from terminal_backends.config import _is_container_backend
     return _create_environment(
         env_type=env_type, image=image, cwd=cwd, timeout=timeout,
         ssh_config=_ssh_config_from_config(config) if env_type == "ssh" else None,
@@ -192,10 +191,9 @@ def _unregister_env(task_id: str, *, force_remove: bool = False):
     terminal/file tool call."""
     from tools.terminal_tool import (
         _active_environments, _creation_locks, _creation_locks_lock, _env_lock,
-        _last_activity,
+        _last_activity, _environment_leases, _pending_environment_cleanup,
     )
     with _env_lock:
-        from tools.terminal_tool import _environment_leases, _pending_environment_cleanup
         if _environment_leases.get(task_id, 0):
             _pending_environment_cleanup[task_id] = bool(
                 force_remove or _pending_environment_cleanup.get(task_id, False))
@@ -239,6 +237,7 @@ def _cleanup_inactive_envs(lifetime_seconds: int = 300):
     """Clean up environments that have been inactive for longer than lifetime_seconds."""
     from tools.terminal_tool import (
         _active_environments, _calls_in_flight, _creation_locks, _creation_locks_lock, _env_lock,
+        _environment_leases, _pending_environment_cleanup,
         _last_activity,
     )
     current_time = time.time()
@@ -263,7 +262,6 @@ def _cleanup_inactive_envs(lifetime_seconds: int = 300):
         # A key with a foreground call in flight is busy, however old its stamp.
         stale = [t for t, last in list(_last_activity.items())
                  if current_time - last > lifetime_seconds and t not in _calls_in_flight]
-        from tools.terminal_tool import _environment_leases, _pending_environment_cleanup
         for key in stale:
             if _environment_leases.get(key, 0):
                 _pending_environment_cleanup.setdefault(key, False)
@@ -459,8 +457,7 @@ def cleanup_vm(task_id: str, *, force_remove: bool = False):
         if not force_remove:
             return
         task_id = sandbox
-    from tools.terminal_tool import _resolve_container_task_id, _resolve_container_alias, _get_env_config
-    from terminal_backends.config import _is_container_backend
+    from tools.terminal_tool import _resolve_container_task_id, _resolve_container_alias, _get_env_config  # health: allow PLC0415 -- terminal_tool owns the registry and imports lifecycle
     requested = task_id or "default"
     task_id = _resolve_container_task_id(task_id)
     if not force_remove and requested != task_id:

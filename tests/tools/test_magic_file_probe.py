@@ -3,10 +3,9 @@ import subprocess
 from unittest.mock import MagicMock
 import pytest
 from tools.file_operations import ShellFileOperations
-from tests.tools.test_file_operations import mock_env
+pytest_plugins = ["tests.tools.test_file_operations"]
 
 def test_sandbox_read_probe_failure_is_not_missing():
-    import errno
     failures = [
         {"output": "bash: /usr/bin/sed: Cannot allocate memory", "returncode": 1},
         {"output": "bash: fork: Resource temporarily unavailable", "returncode": 1},
@@ -40,7 +39,7 @@ def test_sandbox_read_probe_failure_is_not_missing():
         env = MagicMock()
         env.cwd = "/root"
         def missing(command, **kw):
-            proc = subprocess.run(["bash", "-c", command], capture_output=True, text=True)
+            proc = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=False)
             return {"output": proc.stdout + proc.stderr, "returncode": proc.returncode}
         env.execute.side_effect = missing
         result = getattr(ShellFileOperations(env), method)("/nonexistent/hermes-sandbox-probe.txt")
@@ -109,7 +108,7 @@ def test_sandbox_read_missing_file_with_shell_warning(mock_env, tmp_path, method
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
+            text=True, check=False,
         )
         return {"output": proc.stdout, "returncode": proc.returncode}
 

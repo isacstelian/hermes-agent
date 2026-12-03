@@ -782,12 +782,9 @@ class GatewayAuthorizationMixin:
                 and getattr(source, "is_bot", False)
                 and getattr(self, "_startup_restore_in_progress", False)
             ):
-                try:
-                    setattr(event, "_hermes_telegram_bot_guard_accepted", True)
-                except Exception:
-                    pass
+                event._hermes_telegram_bot_guard_accepted = True
             return allowed
-        except Exception:
+        except Exception:  # health: allow BLE001 -- fail-closed SDK/store boundary; decision log excludes token-bearing tracebacks
             if getattr(source, "is_bot", False):
                 logger.warning(
                     "Telegram bot guard decision=drop reason=state_error count=1"

@@ -39,8 +39,8 @@ def _is_silence_narration(content: Optional[str]) -> bool:
 def _apply_gateway_message_before_send(
     target: "DeliveryTarget",
     content: str,
-    metadata: Dict[str, Any],
-) -> Dict[str, Any]:
+    metadata: dict[str, Any],
+) -> dict[str, Any]:
     """Apply plugin-owned metadata to an outbound Telegram delivery.
 
     The hook is deliberately narrow: plugins can provide only the neutral

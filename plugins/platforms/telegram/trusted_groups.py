@@ -127,7 +127,7 @@ class TrustedGroups:
             logger.warning("[%s] Ignoring unsafe Telegram auto-authorized group state", self.adapter.name)
             return set(), False
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            payload = json.loads(path.read_text(encoding="utf-8-sig"))
         except (OSError, UnicodeError, ValueError):
             logger.warning("[%s] Ignoring invalid Telegram auto-authorized group state", self.adapter.name)
             return set(), False
@@ -247,7 +247,7 @@ class TrustedGroups:
         for chat_id in sorted(chat_ids):
             try:
                 member = await bot.get_chat_member(chat_id, bot_id)
-            except Exception as exc:
+            except Exception as exc:  # health: allow BLE001 -- SDK boundary logs redacted diagnostics; raw tracebacks may disclose bot tokens
                 logger.warning(
                     "[%s] Could not validate persisted Telegram group %s: %s",
                     self.adapter.name,
@@ -304,7 +304,7 @@ class TrustedGroups:
                     self._revoked_telegram_auto_authorized_group_ids().add(chat_id)
                     active.discard(chat_id)
                     self._update_telegram_auto_authorized_group(chat_id, allowed=False)
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- SDK boundary logs redacted diagnostics; raw tracebacks may disclose bot tokens
             logger.warning(
                 "[%s] Could not persist Telegram group revocation: %s",
                 self.adapter.name,
@@ -334,7 +334,7 @@ class TrustedGroups:
                 if persisted:
                     self._revoked_telegram_auto_authorized_group_ids().discard(chat_id)
                     self._active_telegram_auto_authorized_group_ids().add(chat_id)
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- SDK boundary logs redacted diagnostics; raw tracebacks may disclose bot tokens
             logger.warning(
                 "[%s] Could not persist Telegram group enrollment: %s",
                 self.adapter.name,
@@ -380,7 +380,7 @@ class TrustedGroups:
                 revoked.discard(new_chat_id)
                 if was_active:
                     active.add(new_chat_id)
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- SDK boundary logs redacted diagnostics; raw tracebacks may disclose bot tokens
             logger.warning(
                 "[%s] Could not persist Telegram group migration: %s",
                 self.adapter.name,

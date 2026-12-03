@@ -153,8 +153,8 @@ def stage_inbound_media(
 
     try:
         env = ensure_task_env(task_id)
-    except Exception as exc:  # noqa: BLE001 — convert startup failure to a note
-        logger.warning("Remote Docker environment creation failed: %s", exc)
+    except Exception as exc:
+        logger.warning("Remote Docker environment creation failed: %s", exc, exc_info=True)
         env = None
     if env is None:
         return [
@@ -190,8 +190,8 @@ def stage_inbound_media(
                 container_roots=(mount["container_path"],),
             )
             bridge.push(host_path, container_path)
-        except Exception as exc:  # noqa: BLE001 — report all staging failures
-            logger.warning("Inbound media staging failed for %s: %s", host_path.name, exc)
+        except Exception as exc:
+            logger.warning("Inbound media staging failed for %s: %s", host_path.name, exc, exc_info=True)
             failures.append((host_path.name or "file", str(exc)))
     return failures
 
@@ -218,7 +218,7 @@ def _active_remote_environment(task_id: Optional[str] = None):
 
         return backend, get_active_env(task_id or "default")
     except Exception as exc:
-        logger.debug("Remote media fetch: could not resolve active env: %s", exc)
+        logger.debug("Remote media fetch: could not resolve active env: %s", exc, exc_info=True)
         return backend, None
 
 
@@ -226,7 +226,7 @@ def fetch_remote_media_with_reason(
     path: str,
     task_id: Optional[str] = None,
     max_bytes: Optional[int] = None,
-) -> Tuple[Optional[str], Optional[str]]:
+) -> tuple[Optional[str], Optional[str]]:
     """Fetch *path* from the active remote backend into the document cache.
 
     Returns ``(local_path, None)`` on success, where *local_path* has already

@@ -6,6 +6,8 @@
 keys. Clarity upscaling is strictly per-call opt-in: default-on degraded text/CJK/faces.
 """
 
+from hermes_constants import get_hermes_home
+from terminal_backends.artifacts.bridge import ArtifactBridge
 import json
 import logging
 import os
@@ -327,7 +329,7 @@ def _agent_cache_base_for_env(env: Any) -> str | None:
     from terminal_backends.terminal_scope import terminal_env
     backend = (terminal_env("TERMINAL_ENV") or "local").strip().lower()
     if backend == "ssh":
-        from terminal_backends.ssh import ssh_shell_hermes_base
+        from terminal_backends.ssh import ssh_shell_hermes_base  # health: allow PLC0415 -- backend-only load avoids ssh -> file_sync -> credential_files cycle
         return ssh_shell_hermes_base()
     return _CACHE_BASE_BY_BACKEND.get(backend)
 
@@ -338,16 +340,14 @@ def _publish_generated_image(env: Any, host_path: str, agent_path: str) -> bool:
         try:
             sync_manager.sync(force=True)
             return True
-        except Exception as exc:  # noqa: BLE001 - keep generation success
-            logger.warning("Could not force-sync generated image artifact: %s", exc)
+        except Exception as exc:
+            logger.warning("Could not force-sync generated image artifact: %s", exc, exc_info=True)
             return False
 
     if not bool(getattr(env, "remote_endpoint", False)):
         return True
 
     try:
-        from hermes_constants import get_hermes_home
-        from terminal_backends.artifacts.bridge import ArtifactBridge
 
         source = Path(host_path)
         bridge = ArtifactBridge(
@@ -358,8 +358,8 @@ def _publish_generated_image(env: Any, host_path: str, agent_path: str) -> bool:
         )
         bridge.push(source, agent_path)
         return True
-    except Exception as exc:  # noqa: BLE001 - keep the host-side image deliverable
-        logger.warning("Could not bridge generated image into remote Docker: %s", exc)
+    except Exception as exc:
+        logger.warning("Could not bridge generated image into remote Docker: %s", exc, exc_info=True)
         return False
 
 

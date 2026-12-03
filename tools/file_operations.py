@@ -690,6 +690,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
                 f"elif [ -e {arg} ] || [ -L {arg} ]; then echo {NOT_REGULAR_SENTINEL}; "
                 f"else echo {MISSING_SENTINEL}; fi")
         except Exception as exc:
+            logger.debug("Sandbox stat probe failed", exc_info=True)
             return 0, f"File could not be read right now: {path}: {exc}"
         stat_output = _strip_terminal_fence_leaks(stat_result.stdout).strip()
         status_line = stat_output.splitlines()[-1].strip() if stat_output else ""
@@ -874,6 +875,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         try:
             probe = self._exec(self._read_probe_cmd(path, offset, end_line, line_clamp_bytes, sentinel))
         except Exception as exc:
+            logger.debug("Sandbox read probe failed", exc_info=True)
             return ReadResult(error=f"File could not be read right now: {path}: {exc}")
         output = probe.stdout or ""
 

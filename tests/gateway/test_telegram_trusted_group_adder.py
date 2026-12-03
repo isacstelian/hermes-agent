@@ -10,6 +10,7 @@ import pytest
 from gateway.config import Platform, PlatformConfig, load_gateway_config
 from gateway.platforms.base import MessageType
 from plugins.platforms.telegram.trusted_groups import TrustedGroups
+from datetime import UTC
 
 
 def _adapter(*, enabled: object = True, trusted=None, extra=None):
@@ -931,7 +932,7 @@ async def test_reconciled_group_runs_through_durable_native_admission(tmp_path, 
         from datetime import datetime, timezone
         message = _message()
         message.from_user.is_bot = sender_is_bot
-        message.date = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        message.date = datetime(2026, 12, 1, tzinfo=UTC)
         adapter._enqueue_text_event(adapter._build_message_event(message, MessageType.TEXT))
         await async_wait_until(lambda: bool(sent) and not adapter._background_tasks, timeout=20,
                                what="reply to reconciled enrolled group")

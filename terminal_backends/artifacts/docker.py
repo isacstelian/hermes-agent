@@ -182,7 +182,7 @@ class DockerArtifacts:
                     text=True,
                     timeout=_FETCH_TIMEOUT_SECONDS,
                     stdin=subprocess.DEVNULL,
-                )
+                check=False, )
             except subprocess.TimeoutExpired:
                 result = None
         if cp_error is not None or result is None or result.returncode != 0:
@@ -396,7 +396,7 @@ class DockerArtifacts:
                         stderr=subprocess.PIPE,
                         timeout=_FETCH_TIMEOUT_SECONDS,
                         stdin=subprocess.DEVNULL,
-                    )
+                    check=False, )
                     if result.returncode != 0:
                         detail = (result.stderr or b"").decode(
                             "utf-8", "replace"
@@ -472,7 +472,7 @@ class DockerArtifacts:
                 text=True,
                 timeout=_FETCH_TIMEOUT_SECONDS,
                 stdin=subprocess.DEVNULL,
-            )
+            check=False, )
         except subprocess.TimeoutExpired:
             result = None
         if result is not None and result.returncode == 0:
@@ -538,10 +538,9 @@ class DockerArtifacts:
                         normalized,
                     ],
                     stdin=payload,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+                    capture_output=True,
                     timeout=_FETCH_TIMEOUT_SECONDS,
-                )
+                check=False, )
             if result.returncode != 0:
                 detail = (result.stderr or b"").decode("utf-8", "replace").strip()
                 raise FileFetchError(
@@ -632,7 +631,7 @@ class DockerArtifacts:
                 stderr=subprocess.DEVNULL,
                 timeout=30,
                 stdin=subprocess.DEVNULL,
-            )
+            check=False, )
         except (OSError, subprocess.TimeoutExpired) as exc:
             logger.warning("Could not clean remote transfer target: %s", exc)
 
@@ -670,10 +669,9 @@ class DockerArtifacts:
                         parent,
                     ],
                     stdin=archive,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+                    capture_output=True,
                     timeout=_FETCH_TIMEOUT_SECONDS,
-                )
+                check=False, )
             if result.returncode != 0:
                 detail = (result.stderr or b"").decode("utf-8", "replace").strip()
                 raise FileFetchError(

@@ -16,6 +16,7 @@ semantics are preserved, while other BaseExceptions stay contained.
 from __future__ import annotations
 
 import logging
+from gateway.platforms.base import SendResult
 
 import pytest
 

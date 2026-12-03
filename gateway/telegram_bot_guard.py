@@ -184,7 +184,7 @@ class TelegramBotGuard:
             pair_times.append(now)
             chat_times.append(now)
             return self._decision(True, "accept", depth=depth)
-        except Exception:
+        except Exception:  # health: allow BLE001 -- arbitrary guard-store failure becomes a sanitized fail-closed verdict
             return self._decision(False, "state_error")
 
     def note_outbound(
@@ -223,7 +223,7 @@ class TelegramBotGuard:
                     depth,
                     now + MESSAGE_DEPTH_TTL_SECONDS,
                 )
-        except Exception:
+        except Exception:  # health: allow BLE001 -- arbitrary guard-store failure becomes a sanitized fail-closed verdict
             return
 
     def _note_human_inbound(self, event: Any) -> None:
@@ -241,7 +241,7 @@ class TelegramBotGuard:
                 0,
                 now + MESSAGE_DEPTH_TTL_SECONDS,
             )
-        except Exception:
+        except Exception:  # health: allow BLE001 -- arbitrary guard-store failure becomes a sanitized fail-closed verdict
             return
 
     def _load_state(self, now: float) -> TelegramBotGuardState:

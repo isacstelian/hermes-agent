@@ -184,7 +184,7 @@ def stage_remote_auto_inputs(self) -> None:
                     max_bytes=64 * 1024,
                 )
                 try:
-                    manifest = json.loads(local_manifest.read_text())
+                    manifest = json.loads(local_manifest.read_text(encoding="utf-8-sig"))
                 except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                     raise RuntimeError(
                         "Docker remote credential manifest is unreadable"
@@ -231,7 +231,7 @@ def stage_remote_auto_inputs(self) -> None:
         bridge_cache.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=bridge_cache) as temp_dir:
             local_manifest = Path(temp_dir) / "credentials.json"
-            local_manifest.write_text(json.dumps(sorted(entries)))
+            local_manifest.write_text(json.dumps(sorted(entries)), encoding="utf-8")
             try:
                 ArtifactBridge(
                     self,

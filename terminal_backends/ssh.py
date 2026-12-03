@@ -92,9 +92,10 @@ def _open_control_dir() -> tuple[Path, bool]:
 def _validated_ssh_hermes_dir() -> str | None:
     """Read and normalize terminal.ssh_hermes_dir; None selects the default."""
     try:
-        from hermes_cli.config import load_config
+        from hermes_cli.config import load_config  # health: allow PLC0415 -- config imports backend setup; resolve the owning profile only at call time
         value = ((load_config() or {}).get("terminal") or {}).get("ssh_hermes_dir")
     except Exception:
+        logger.debug("Could not read SSH sync directory configuration", exc_info=True)
         return None
     if value is None:
         return None

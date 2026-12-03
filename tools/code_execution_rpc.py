@@ -259,6 +259,7 @@ def _rpc_poll_loop(env, rpc_dir: str, task_id: str, tool_call_log: list, tool_ca
                 try:
                     _remote_write(env, response_path, tool_result, atomic=True, timeout=60, check=True)
                 except Exception:
+                    logger.debug("Remote RPC response publication failed", exc_info=True)
                     error = f"Could not transfer response for tool '{request.get('tool', '')}'; the tool was executed and must not be replayed blindly."
                     tool_call_log.append({"tool": request.get("tool", ""), "error": error, "transfer_failed": True})
                     try:

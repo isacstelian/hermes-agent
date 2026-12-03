@@ -187,7 +187,7 @@ class TestSandboxLookupUsesTheAgentSessionId:
         adapter._keep_typing = _hold_typing
 
         async def handler(event):
-            setattr(event, "_artifact_task_id", run_session_id)
+            event._artifact_task_id = run_session_id
             current_session[0] = compressed_session_id
             return "MEDIA:/root/first-turn.pdf"
 

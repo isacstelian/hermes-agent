@@ -1,6 +1,7 @@
 """Registry-facing sync handlers for MCP tools and utility tools (resources/prompts), plus the per-call recovery
 ladder: trust gating, circuit breaker, auth (401) refresh, session-expired reconnect and dead-stdio respawn retry."""
 
+from gateway.session_context import current_attachments_meta
 import logging
 import asyncio
 import contextvars
@@ -1026,7 +1027,6 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
         # per-thread prompt callbacks travel next to the contextvars snapshot.
         turn_callbacks = capture_thread_callbacks()
 
-        from gateway.session_context import current_attachments_meta
         call_meta = current_attachments_meta() if getattr(server, "_config", {}).get("forward_current_attachments") is True else None
         statuses: dict = {}  # this call's tools/call responses by JSON-RPC id (_claim_tool_call_401)
 

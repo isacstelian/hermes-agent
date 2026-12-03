@@ -9,7 +9,7 @@ import tempfile
 import time
 import weakref
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timezone, UTC
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -91,8 +91,8 @@ def is_transient(adapter, error):
 def sent_time(message):
     sent = message.date
     if not isinstance(sent, datetime):
-        sent = datetime.now(timezone.utc)
-    return sent.replace(tzinfo=timezone.utc) if sent.tzinfo is None else sent
+        sent = datetime.now(UTC)
+    return sent.replace(tzinfo=UTC) if sent.tzinfo is None else sent
 
 
 def local_time(message):
@@ -161,7 +161,7 @@ class MediaRetries:
         self.logger.error(
             "[Telegram] media-retry LOST kind=%s chat=%s message=%s sent_at=%s reason=%s",
             state.kind, state.event.source.chat_id, state.event.message_id,
-            sent_time(state.message).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            sent_time(state.message).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
             reason,
         )
 
@@ -175,7 +175,7 @@ class MediaRetries:
                 metadata=_thread_metadata_for_source(state.event.source, state.event.message_id),
             )
             return result.success
-        except Exception as error:
+        except Exception as error:  # health: allow BLE001 -- SDK boundary logs redacted diagnostics; raw tracebacks may disclose bot tokens
             from .adapter import _redact_telegram_error_text
 
             self.logger.warning("[Telegram] media-retry notice failed: %s", _redact_telegram_error_text(error))
@@ -202,7 +202,7 @@ class MediaRetries:
                 state.attempts += 1
                 try:
                     await adapter._cache_and_dispatch_media(state.message, state.event, retry=state)
-                except Exception as error:
+                except Exception as error:  # health: allow BLE001 -- SDK boundary logs redacted diagnostics; raw tracebacks may disclose bot tokens
                     if not is_transient(adapter, error):
                         if state.t1_sent or not adapter._media_retry_notices_enabled:
                             break
@@ -247,7 +247,7 @@ class MediaRetries:
         except asyncio.CancelledError:
             self.log_lost(state, "shutdown")
             raise
-        except Exception as error:
+        except Exception as error:  # health: allow BLE001 -- SDK boundary logs redacted diagnostics; raw tracebacks may disclose bot tokens
             from .adapter import _redact_telegram_error_text
 
             self.logger.error("[Telegram] media-retry failed: %s", _redact_telegram_error_text(error))
@@ -266,7 +266,7 @@ class MediaRetries:
         path = Path(filename)
         try:
             shutil.copyfile(audio_path, path)
-        except Exception:
+        except Exception:  # health: allow BLE001 -- SDK boundary logs redacted diagnostics; raw tracebacks may disclose bot tokens
             self.remove_voice_file(path)
             raise
         state = VoiceRetry(
@@ -312,7 +312,7 @@ class MediaRetries:
                     if result.success:
                         return
                     break
-                except Exception as error:
+                except Exception as error:  # health: allow BLE001 -- SDK boundary logs redacted diagnostics; raw tracebacks may disclose bot tokens
                     if not is_transient(adapter, error):
                         break
                     state.error = error
@@ -329,7 +329,7 @@ class MediaRetries:
                             "[Telegram] voice-retry caption send failed: %s",
                             _redact_telegram_error_text(result.error),
                         )
-                except Exception as error:
+                except Exception as error:  # health: allow BLE001 -- SDK boundary logs redacted diagnostics; raw tracebacks may disclose bot tokens
                     self.logger.warning(
                         "[Telegram] voice-retry caption send failed: %s",
                         _redact_telegram_error_text(error),

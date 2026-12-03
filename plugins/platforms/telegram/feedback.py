@@ -62,7 +62,7 @@ async def _handle_plugin_callback_query(
             chat_id=str(chat_id) if chat_id is not None else None,
             thread_id=str(thread_id) if thread_id is not None else None,
             message_id=(
-                str(getattr(getattr(query, "message", None), "message_id"))
+                str(getattr(query, "message", None).message_id)
                 if getattr(getattr(query, "message", None), "message_id", None)
                 is not None
                 else None

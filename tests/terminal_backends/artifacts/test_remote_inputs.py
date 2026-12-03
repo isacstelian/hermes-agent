@@ -248,7 +248,7 @@ def test_remote_auto_inputs_stage_from_read_only_source_directory(monkeypatch, t
     skill.write_text("# Read only")
 
     monkeypatch.setattr(
-        "terminal_backends.artifacts.remote.get_credential_file_mounts", lambda: []
+        "terminal_backends.artifacts.remote.get_credential_file_mounts", list
     )
     monkeypatch.setattr(
         "terminal_backends.artifacts.remote.get_skills_directory_mount",
@@ -354,7 +354,7 @@ def test_remote_persistent_auto_inputs_reconcile_credentials(monkeypatch, tmp_pa
         "terminal_backends.artifacts.remote.get_credential_file_mounts", lambda: list(declared)
     )
     monkeypatch.setattr(
-        "terminal_backends.artifacts.remote.get_skills_directory_mount", lambda: []
+        "terminal_backends.artifacts.remote.get_skills_directory_mount", list
     )
 
     class _Bridge:

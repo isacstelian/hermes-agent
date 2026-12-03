@@ -7,9 +7,7 @@ import subprocess
 import io
 import tarfile
 from pathlib import Path
-import json
 import logging
-import shlex
 from unittest.mock import MagicMock
 
 import pytest
@@ -644,7 +642,7 @@ class TestRemoteHermesBase:
         skill = tmp_path / "skills" / "demo" / "SKILL.md"
         skill.parent.mkdir(parents=True)
         skill.write_text("original skill", encoding="utf-8")
-        monkeypatch.setattr("terminal_backends.credential_files.get_credential_file_mounts", lambda: [])
+        monkeypatch.setattr("terminal_backends.credential_files.get_credential_file_mounts", list)
         monkeypatch.setattr(ssh_env, "FileSyncManager", FileSyncManager)
         uploaded = []
         upload = MagicMock(side_effect=lambda files: uploaded.extend((Path(src).read_text(), dest) for src, dest in files))

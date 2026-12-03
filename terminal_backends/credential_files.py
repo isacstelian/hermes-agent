@@ -416,7 +416,7 @@ def to_agent_visible_cache_path(host_path: str, container_base: str = "/root/.he
     """
     backend = _terminal_backend()
     if backend == "ssh":
-        from terminal_backends.ssh import ssh_shell_hermes_base
+        from terminal_backends.ssh import ssh_shell_hermes_base  # health: allow PLC0415 -- backend-only load avoids ssh -> file_sync -> credential_files cycle
         container_base = ssh_shell_hermes_base()
     elif backend in _HOME_RELATIVE_BACKENDS:
         container_base = "~/.hermes"
@@ -439,7 +439,7 @@ def to_agent_visible_skill_path(host_path: str) -> str:
     backend = _terminal_backend()
     base = "/root/.hermes"
     if backend == "ssh":
-        from terminal_backends.ssh import ssh_shell_hermes_base
+        from terminal_backends.ssh import ssh_shell_hermes_base  # health: allow PLC0415 -- backend-only load avoids ssh -> file_sync -> credential_files cycle
         base = ssh_shell_hermes_base()
     elif backend in _HOME_RELATIVE_BACKENDS:
         base = "~/.hermes"
