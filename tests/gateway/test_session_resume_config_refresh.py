@@ -627,6 +627,9 @@ async def test_a_second_resume_during_terminal_cleanup_waits_for_the_refresh(tmp
     resumes = []
     try:
         sid = (await _call(owner, 'session.create', request_id='t', source='cli', cwd=str(tmp_path)))['session_id']
+        from tools import terminal_tool
+        monkeypatch.setitem(terminal_tool._active_environments,
+                            f'session:{authority.sessions[sid].route}', _Sandbox())
         generation = session_row(store.persistence, sid)['runtime_generation']
         (home / 'config.yaml').write_text(AFTER)
         resume = {'id': 1, 'method': 'session.resume', 'params': {'session_id': sid}}

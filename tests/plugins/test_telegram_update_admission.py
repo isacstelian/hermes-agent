@@ -779,10 +779,9 @@ async def test_only_pre_handoff_failure_reopens_admission(monkeypatch, tmp_path,
         if stage == "inline":
             monkeypatch.setattr(InlineQuery, "answer", effect_then_fail)
         if stage == "media_warning":
-            # Every retry still runs (3 fetches), just without the production 2 s / 5 s backoff,
-            # so the warning reply is reached inside the 2 s entry wait below.
-            monkeypatch.setattr(telegram_media_fetch, "FETCH_RETRY_DELAYS", (0.0, 0.0))
-            monkeypatch.setattr(type(adapter._bot), "get_file", AsyncMock(side_effect=OSError("download unavailable")))
+            # A permanent malformed attachment reaches the warning boundary; transient
+            # transport failures belong to the media retry owner instead.
+            monkeypatch.setattr(type(adapter._bot), "get_file", AsyncMock(side_effect=ValueError("unreadable media")))
             monkeypatch.setattr(Message, "reply_text", effect_then_fail)
         first = asyncio.create_task(app.process_update(update(app.bot, **args)))
         await asyncio.wait_for(entered.wait(), 2)
