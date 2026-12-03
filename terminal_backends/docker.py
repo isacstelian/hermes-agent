@@ -29,6 +29,9 @@ from terminal_backends.artifacts.remote import (
     docker_endpoint_is_remote, _volume_spec_uses_host_path, _extra_args_use_host_bind,
     stage_remote_auto_inputs,
 )
+from terminal_backends.containers.legacy import (
+    DockerMigration, _MOUNTS_LABEL_KEY, _TASK_KEY_LABEL_KEY, _PROFILE_KEY_LABEL_KEY,
+)
 from hermes_constants import get_hermes_home
 from terminal_backends.environment import BaseEnvironment, FileFetchError, EnvironmentConnectionError, _SHELL_ENV_NAME_RE, get_sandbox_dir
 from terminal_backends.config import (
@@ -122,6 +125,10 @@ def _get_active_profile_name() -> str:
     at container-create time so a container stays tagged with its creator even if the process switches
     profiles."""
     return home_profile_name()
+
+
+def _identity_label_value(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:32]
 
 
 def _container_identity(shared_key: str = "") -> str:
@@ -770,7 +777,15 @@ class DockerEnvironment(BaseEnvironment):
             "hermes-agent": "1",
             "hermes-task-id": task_label,
             "hermes-profile": profile_name,
-            _EGRESS_LABEL_KEY: egress_label}
+            _EGRESS_LABEL_KEY: egress_label,
+            _TASK_KEY_LABEL_KEY: hashlib.sha256(task_id.encode()).hexdigest()[:32],
+            _PROFILE_KEY_LABEL_KEY: hashlib.sha256(self._volume_profile.encode()).hexdigest()[:32],
+            _MOUNTS_LABEL_KEY: hashlib.sha256(json.dumps({
+                "remote_endpoint": self._remote_endpoint, "security_args": security_args,
+                "user_args": user_args, "writable_args": writable_args,
+                "volume_args": volume_args, "extra_args": validated_extra,
+            }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16],
+        }
         if workspace := _WORKSPACE_TASK_RE.search(task_id or ""):
             self._labels[_WORKSPACE_LABEL_KEY] = workspace.group(1)
         # Explicit sharing opts into the first creator's settings. Otherwise,
@@ -966,7 +981,9 @@ class DockerEnvironment(BaseEnvironment):
         Network guard is lockdown-only: a bridge container under ``docker_network: false``
         is removed and recreated, but a ``none`` container under default config is kept so
         ``--network=none`` in extra args doesn't churn containers every startup."""
-        existing = self._find_reusable_container(task_label, profile_name, egress_label)
+        migrated = self._remove_stale_config_containers(
+            task_label, profile_name, egress_label, self._labels[_MOUNTS_LABEL_KEY])
+        existing = migrated or self._find_reusable_container(task_label, profile_name, egress_label)
         if existing is None:
             return False
         container_id, state = existing
@@ -1159,6 +1176,18 @@ class DockerEnvironment(BaseEnvironment):
                 active.expected_generation = previous
 
 
+    def _remove_stale_config_containers(self, task_label, profile_label, egress_label, mounts_label):
+        return DockerMigration(self)._remove_stale_config_containers(task_label, profile_label, egress_label, mounts_label)
+
+    def _legacy_migration_lock(self, task_label, profile_label):
+        return DockerMigration(self)._legacy_migration_lock(task_label, profile_label)
+
+    def _legacy_container_has_expected_mounts(self, container_id):
+        return DockerMigration(self)._legacy_container_has_expected_mounts(container_id)
+
+    def _migrate_legacy_container(self, container_id):
+        return DockerMigration(self)._migrate_legacy_container(container_id)
+
     # --- Env forwarding ---
     def _docker_client_env(self, values: dict[str, str]) -> dict[str, str] | None:
         """Env for the docker-client subprocess carrying forwarded values (pairs with name-only
@@ -1350,7 +1379,7 @@ class DockerEnvironment(BaseEnvironment):
         return (result.stdout.strip() or None) if result is not None else None
 
     def _find_reusable_container(
-        self, task_label: str, profile_label: str, egress_label: str) -> Optional[tuple[str, str]]:
+        self, task_label: str, profile_label: str, egress_label: str, mounts_label: str | None = None) -> Optional[tuple[str, str]]:
         """``(container_id, state)`` of an existing container labeled for this task/profile/
         egress posture and immutable environment, or ``None`` on miss or any failure.
         Explicit shared keys opt out of the environment filter. The egress posture is a label
@@ -1363,6 +1392,11 @@ class DockerEnvironment(BaseEnvironment):
             "--filter", f"label=hermes-task-id={task_label}",
             "--filter", f"label=hermes-profile={profile_label}",
             "--filter", f"label={_EGRESS_LABEL_KEY}={egress_label}"]
+        for label in (_TASK_KEY_LABEL_KEY, _PROFILE_KEY_LABEL_KEY):
+            if value := self._labels.get(label):
+                filters.extend(["--filter", f"label={label}={value}"])
+        if mounts_label:
+            filters.extend(["--filter", f"label={_MOUNTS_LABEL_KEY}={mounts_label}"])
         if environment_label := self._labels.get(_ENVIRONMENT_LABEL_KEY):
             filters.extend(["--filter", f"label={_ENVIRONMENT_LABEL_KEY}={environment_label}"])
         result = _docker_query(
