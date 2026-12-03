@@ -40,7 +40,7 @@ _registered_files_var: ContextVar[dict[str, str]] = ContextVar("_registered_file
 # Cache for config-based file list, one entry per profile home (tests reset it).
 _config_files: dict[str, list[dict[str, str]]] = {}
 # Reused across calls so sanitized skill copies don't accumulate.
-_safe_skills_tempdir: Path | None = None
+_safe_skills_tempdirs: dict[Path, Path] = {}
 
 
 def _get_registered() -> dict[str, str]:
@@ -250,8 +250,6 @@ def get_skills_directory_mount(container_base: str = "/root/.hermes") -> list[di
 
 def _safe_skills_path(skills_dir: Path) -> str:
     """Return *skills_dir* if symlink-free, else a sanitized temp copy (same exclusions as sync)."""
-    global _safe_skills_tempdir
-
     symlinks = [p for p in skills_dir.rglob("*") if p.is_symlink()]
     if not symlinks:
         return str(skills_dir)
@@ -262,9 +260,12 @@ def _safe_skills_path(skills_dir: Path) -> str:
     import shutil
     import tempfile
 
-    if _safe_skills_tempdir and _safe_skills_tempdir.is_dir():
-        shutil.rmtree(_safe_skills_tempdir, ignore_errors=True)
-    safe_dir = _safe_skills_tempdir = Path(tempfile.mkdtemp(prefix="hermes-skills-safe-"))
+    source_key = skills_dir.resolve()
+    previous = _safe_skills_tempdirs.get(source_key)
+    if previous and previous.is_dir():
+        shutil.rmtree(previous, ignore_errors=True)
+    safe_dir = Path(tempfile.mkdtemp(prefix="hermes-skills-safe-"))
+    _safe_skills_tempdirs[source_key] = safe_dir
 
     for base, files in _walk_skill_tree(skills_dir):
         (safe_dir / base.relative_to(skills_dir)).mkdir(parents=True, exist_ok=True)
@@ -295,6 +296,7 @@ _CACHE_DIRS: list[tuple[str, str]] = [
     ("cache/screenshots", "browser_screenshots"),
     ("cache/web", "web_cache"),
     ("cache/delegation", "delegation_cache"),
+    ("cache/terminal-output", "cache/terminal-output"),
     ("cache/spillover", "cache/spillover"),  # oversized tool results; host side is canonical
     ("cache/pruned", "cache/pruned"),  # byte-exact originals of pruned tool results (the stubs name them)
     # Unswept generated image/video deliverables (#126445) need their own mount/sync

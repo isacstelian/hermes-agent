@@ -147,3 +147,93 @@ def test_handle_image_generate_postprocesses_plugin_result(monkeypatch, tmp_path
 
     assert seen_task_ids == ["plugin-task"]
     assert result["agent_visible_image"] == "/home/remote/.hermes/cache/images/plugin.png"
+
+def test_postprocess_bridges_generated_image_into_remote_docker(monkeypatch, tmp_path):
+    from tools import image_generation_tool
+
+    hermes_home = tmp_path / ".hermes"
+    image_dir = hermes_home / "cache" / "images"
+    image_dir.mkdir(parents=True)
+    image_path = image_dir / "generated.png"
+    image_path.write_bytes(b"png")
+
+    class DockerEnvironment:
+        remote_endpoint = True
+        _sync_manager = None
+
+    pushed = []
+
+    class FakeArtifactBridge:
+        def __init__(self, environment, **kwargs):
+            assert environment is env
+            assert kwargs == {
+                "cache_dir": hermes_home / "cache" / "artifact-bridge",
+                "host_roots": (image_dir,),
+                "container_roots": ("/root/.hermes/cache/images",),
+            }
+
+        def push(self, host_path, container_path):
+            pushed.append((host_path, container_path))
+
+    env = DockerEnvironment()
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    monkeypatch.setattr(image_generation_tool, "_active_terminal_env", lambda _task_id: env)
+    monkeypatch.setattr(
+        "terminal_backends.artifacts.bridge.ArtifactBridge",
+        FakeArtifactBridge,
+    )
+
+    raw = json.dumps({"success": True, "image": str(image_path)})
+    result = json.loads(
+        image_generation_tool._postprocess_image_generate_result(raw, task_id="task-1")
+    )
+
+    agent_path = "/root/.hermes/cache/images/generated.png"
+    assert pushed == [(image_path, agent_path)]
+    assert result["host_image"] == str(image_path)
+    assert result["agent_visible_image"] == agent_path
+
+
+
+def test_postprocess_does_not_publish_unavailable_remote_docker_path(
+    monkeypatch, tmp_path, caplog
+):
+    from tools import image_generation_tool
+
+    hermes_home = tmp_path / ".hermes"
+    image_dir = hermes_home / "cache" / "images"
+    image_dir.mkdir(parents=True)
+    image_path = image_dir / "generated.png"
+    image_path.write_bytes(b"png")
+
+    class DockerEnvironment:
+        remote_endpoint = True
+        _sync_manager = None
+
+    class FailingArtifactBridge:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def push(self, _host_path, _container_path):
+            raise RuntimeError("remote daemon unavailable")
+
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    monkeypatch.setattr(
+        image_generation_tool,
+        "_active_terminal_env",
+        lambda _task_id: DockerEnvironment(),
+    )
+    monkeypatch.setattr(
+        "terminal_backends.artifacts.bridge.ArtifactBridge",
+        FailingArtifactBridge,
+    )
+
+    raw = json.dumps({"success": True, "image": str(image_path)})
+    with caplog.at_level("WARNING"):
+        result = json.loads(
+            image_generation_tool._postprocess_image_generate_result(raw, task_id="task-1")
+        )
+
+    assert result == {"success": True, "image": str(image_path)}
+    assert "remote daemon unavailable" in caplog.text
+

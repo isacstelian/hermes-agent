@@ -787,3 +787,21 @@ class TestMasterCredentialStoresAreNeverMountable:
             assert cf.get_credential_file_mounts() == []
         rec = next(r for r in caplog.records if "read guard raised" in r.message)
         assert rec.exc_info is not None, "traceback must be attached (logger.exception)"
+
+def test_multiple_sanitized_roots_remain_available(tmp_path):
+    from terminal_backends.credential_files import _safe_skills_path
+    roots = []
+    for name in ("first", "second"):
+        root = tmp_path / name
+        root.mkdir()
+        (root / "SKILL.md").write_text(f"# {name}")
+        (root / "link").symlink_to(tmp_path / "outside")
+        roots.append(root)
+
+    safe_first = Path(_safe_skills_path(roots[0]))
+    safe_second = Path(_safe_skills_path(roots[1]))
+
+    assert (safe_first / "SKILL.md").read_text() == "# first"
+    assert (safe_second / "SKILL.md").read_text() == "# second"
+
+

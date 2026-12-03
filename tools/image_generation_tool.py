@@ -9,9 +9,11 @@ keys. Clarity upscaling is strictly per-call opt-in: default-on degraded text/CJ
 import json
 import logging
 import os
+import posixpath
 import datetime
 import threading
 import uuid
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 # Imported lazily by _load_fal_client() (~64 ms on every CLI cold start); a test-monkeypatched
@@ -330,6 +332,37 @@ def _agent_cache_base_for_env(env: Any) -> str | None:
     return _CACHE_BASE_BY_BACKEND.get(backend)
 
 
+def _publish_generated_image(env: Any, host_path: str, agent_path: str) -> bool:
+    sync_manager = getattr(env, "_sync_manager", None)
+    if sync_manager is not None:
+        try:
+            sync_manager.sync(force=True)
+            return True
+        except Exception as exc:  # noqa: BLE001 - keep generation success
+            logger.warning("Could not force-sync generated image artifact: %s", exc)
+            return False
+
+    if not bool(getattr(env, "remote_endpoint", False)):
+        return True
+
+    try:
+        from hermes_constants import get_hermes_home
+        from terminal_backends.artifacts.bridge import ArtifactBridge
+
+        source = Path(host_path)
+        bridge = ArtifactBridge(
+            env,
+            cache_dir=get_hermes_home() / "cache" / "artifact-bridge",
+            host_roots=(source.parent,),
+            container_roots=(posixpath.dirname(agent_path) or "/",),
+        )
+        bridge.push(source, agent_path)
+        return True
+    except Exception as exc:  # noqa: BLE001 - keep the host-side image deliverable
+        logger.warning("Could not bridge generated image into remote Docker: %s", exc)
+        return False
+
+
 def _postprocess_image_generate_result(raw: str, task_id: str | None = None) -> str:
     """Annotate successful local results: ``image`` stays the host/gateway-deliverable path;
     ``agent_visible_image`` is the same file as seen by a non-local terminal backend."""
@@ -354,12 +387,8 @@ def _postprocess_image_generate_result(raw: str, task_id: str | None = None) -> 
         return raw
     if not agent_path or agent_path == image:
         return raw
-    sync_manager = getattr(env, "_sync_manager", None)
-    if sync_manager is not None:
-        try:
-            sync_manager.sync(force=True)
-        except Exception as exc:
-            logger.warning("Could not force-sync generated image artifact: %s", exc)
+    if env is not None and not _publish_generated_image(env, image, agent_path):
+        return raw
     payload.setdefault("host_image", image)
     payload.setdefault("agent_visible_image", agent_path)
     return json.dumps(payload, ensure_ascii=False)
