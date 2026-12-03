@@ -106,7 +106,9 @@ def _settled(record):
 def _responses_fingerprint_keys(body):
     """``truncation`` joins the fingerprint only when sent, so an exact retry of a request
     recorded before it was fingerprinted keeps matching its stored key."""
-    return _RESPONSES_FINGERPRINT_KEYS + (("truncation",) if body.get("truncation") is not None else ())
+    return (_RESPONSES_FINGERPRINT_KEYS
+            + (("truncation",) if body.get("truncation") is not None else ())
+            + (("session_id",) if body.get("session_id") else ()))
 
 
 async def _response_identity(store, durable_key):
@@ -1386,6 +1388,10 @@ class OpenAICompatRoutesMixin:
             body = await request.json()
         except Exception:
             return _invalid_request("Invalid JSON in request body")
+        from gateway.platforms.api_server_request_options import validate_response_session_id
+        session_error = validate_response_session_id(self, request, body)
+        if session_error is not None:
+            return session_error
         raw_input = body.get("input")
         if raw_input is None:
             return _error_response("Missing 'input' field", 400)

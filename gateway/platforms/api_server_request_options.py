@@ -73,3 +73,19 @@ def _request_agent_overrides(
     if isinstance(model_options, dict):
         overrides["model_options"] = dict(model_options)
     return overrides
+
+
+def validate_response_session_id(adapter, request, body=None):
+    """Apply the existing authenticated header-continuation policy to Responses."""
+    import re
+    from gateway.platforms.api_server import _error_response
+    from gateway.session import _is_path_unsafe
+    header = request.headers.get("X-Hermes-Session-Id", "").strip()
+    if header and not adapter._expected_api_key():
+        return _error_response("Session continuation requires API key authentication. Configure API_SERVER_KEY.", 403)
+    value = header or ((body or {}).get("session_id") or "")
+    if not isinstance(value, str) or re.search(r"[\r\n\x00]", value) or (value and _is_path_unsafe(value)):
+        return _error_response("Invalid session ID", 400)
+    if len(value) > adapter._MAX_SESSION_HEADER_LEN:
+        return _error_response("Session ID too long", 400)
+    return None

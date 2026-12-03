@@ -10,9 +10,11 @@ from persistence import AuthorityRefusal
 
 def request_binding(adapter, request, durable_key):
     from gateway.platforms.api_server import _make_request_fingerprint
-    return _make_request_fingerprint({'request': durable_key[1],
-        'declared_session_key': adapter._parse_session_key_header(request)[0]},
-        keys=('request', 'declared_session_key'))
+    identity = {'request': durable_key[1],
+                'declared_session_key': adapter._parse_session_key_header(request)[0]}
+    if continued := request.headers.get('X-Hermes-Session-Id', '').strip():
+        identity['continued_session_id'] = continued
+    return _make_request_fingerprint(identity, keys=tuple(identity))
 
 
 def _lookup_admission(authority, store, durable_key, request_id):
@@ -172,7 +174,7 @@ async def prepare_context(adapter, request, body, gateway_session_key, durable_k
     if error is not None:
         return None, error
     history = []
-    if body.get('conversation_history'):
+    if 'conversation_history' in body:
         history, error = _parse_conversation_history(body['conversation_history'])
         if error is not None:
             return None, error
@@ -190,16 +192,21 @@ async def prepare_context(adapter, request, body, gateway_session_key, durable_k
             return None, error
         if instructions is None:
             instructions = stored.get('instructions')
-    history.extend(messages[:-1])
+    if not body.get('conversation_history') and not history:
+        history.extend(messages[:-1])
     user_message = messages[-1].get('content', '') if messages else ''
     if not _content_has_visible_payload(user_message):
         return None, _error_response('No user message found in input', 400)
     if body.get('truncation') == 'auto':
         history = _auto_truncate_response_history(history)
     declared_selected = not stored_session_id and bool(gateway_session_key)
-    session_id = stored_session_id or await asyncio.to_thread(
+    continued_id = request.headers.get('X-Hermes-Session-Id', '').strip()
+    # The header opts into server history. A body ID only identifies/correlates this run.
+    session_id = continued_id or body.get('session_id') or stored_session_id or await asyncio.to_thread(
         adapter._declared_conversation_session, gateway_session_key) or str(uuid.uuid4())
-    if durable_key and not stored_session_id and not gateway_session_key:
+    history_from_session = bool(continued_id and not history)
+    declared_selected = declared_selected and not (continued_id or body.get('session_id'))
+    if durable_key and not stored_session_id and not gateway_session_key and not (continued_id or body.get('session_id')):
         session_id = 'response-' + hashlib.sha256(f'{scope}\0{key}'.encode()).hexdigest()
     route, overrides, error = adapter._select_request_route(body, session_id=session_id,
         gateway_session_key=gateway_session_key, model_alias=body.get('model'))
@@ -207,7 +214,8 @@ async def prepare_context(adapter, request, body, gateway_session_key, durable_k
         return None, error
     from gateway.platforms.api_server import _request_relay_metadata
     run_kwargs = dict(user_message=user_message, conversation_history=history,
-        ephemeral_system_prompt=instructions, session_id=session_id,
+        ephemeral_system_prompt=instructions, session_id=session_id, history_from_session=history_from_session,
+        session_history_delivery="1" if history_from_session else "",
         gateway_session_key=gateway_session_key, bind_declared_conversation=declared_selected,
         **overrides, route=route, relay_metadata=_request_relay_metadata(body))
     if stored_session_id and stored_session_id != chain_root:
