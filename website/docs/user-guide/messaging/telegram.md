@@ -1687,3 +1687,9 @@ after restart they become active only after `getChatMember` confirms administrat
 In this opt-in mode, explicit `allowed_chats` / `group_allowed_chats` and active enrollments
 are the only admitted groups, including button callbacks. Mentions and sender allowlists
 cannot bypass that boundary. Existing mention and topic gates still apply.
+
+Magic's bot-origin guard reads `platforms.telegram.extra.allow_bots` before the legacy
+`TELEGRAM_ALLOW_BOTS` fallback (`none` by default). Enabled policies must have a working
+guard or Telegram startup is refused. It deduplicates messages, limits exchanges by peer
+and chat, tracks reply depth, and retains admission across startup queue replay. The
+upstream `gateway.bot_loop_guard` continues to apply as well.

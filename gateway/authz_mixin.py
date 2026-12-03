@@ -737,6 +737,65 @@ class GatewayAuthorizationMixin:
             return set()
         return {s for e in resolved_ids if isinstance(e, (str, int)) and (s := str(e).strip())}
 
+    def _telegram_bot_origin_allowed(self, event) -> bool:
+        """Apply Telegram's bot-origin guard before hooks or session state."""
+        from gateway.run import logger
+
+        source = getattr(event, "source", None)
+        if getattr(source, "platform", None) != Platform.TELEGRAM:
+            return True
+
+        if (
+            getattr(event, "_hermes_startup_restore_replay", False) is True
+            and getattr(event, "_hermes_telegram_bot_guard_accepted", False) is True
+        ):
+            return True
+
+        adapter = self._intake_adapter_for(source) or self._delivery_adapter_for(source)
+        guard = getattr(adapter, "_bot_loop_guard", None) if adapter is not None else None
+        if guard is None:
+            if getattr(source, "is_bot", False):
+                logger.warning(
+                    "Telegram bot guard decision=drop reason=state_error count=1"
+                )
+                return False
+            return True
+
+        bot = getattr(adapter, "_bot", None)
+        receiver_bot_id = str(getattr(bot, "id", "") or "")
+        username_fn = getattr(adapter, "_current_bot_username", None)
+        receiver_username = (
+            str(username_fn() or "")
+            if callable(username_fn)
+            else str(getattr(bot, "username", "") or "")
+        )
+        try:
+            allowed = bool(
+                guard.evaluate(
+                    event,
+                    receiver_bot_id=receiver_bot_id,
+                    receiver_username=receiver_username,
+                ).allowed
+            )
+            if (
+                allowed
+                and getattr(source, "is_bot", False)
+                and getattr(self, "_startup_restore_in_progress", False)
+            ):
+                try:
+                    setattr(event, "_hermes_telegram_bot_guard_accepted", True)
+                except Exception:
+                    pass
+            return allowed
+        except Exception:
+            if getattr(source, "is_bot", False):
+                logger.warning(
+                    "Telegram bot guard decision=drop reason=state_error count=1"
+                )
+                return False
+            return True
+
+
     def _chat_scoped_grant(self, source, adapter_profile, is_group: bool, allow_adapter_delegation: bool) -> bool:
         """Grants that need no ``user_id`` (checked before the no-user-id guard)."""
         # Trusted-upstream delegation (relay): the connector authenticates this gateway's WS and
@@ -773,6 +832,10 @@ class GatewayAuthorizationMixin:
             with contextlib.suppress(Exception):
                 from hermes_cli.plugins import discover_plugins
                 discover_plugins()
+            if source.platform == Platform.TELEGRAM:
+                live_guard = getattr(self._delivery_adapter_for(source), "_bot_loop_guard", None)
+                if live_guard is not None:
+                    return live_guard.policy in {"mentions", "all"}
             allow_bots_var = authz_field(source.platform.value, "allow_bots_env", _registry_entry(source.platform)) or ""
             if allow_bots_var:
                 extra = {}

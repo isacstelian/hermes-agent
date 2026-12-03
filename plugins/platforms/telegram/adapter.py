@@ -142,6 +142,7 @@ import sys
 
 from functools import cached_property
 from plugins.platforms.telegram.trusted_groups import TrustedGroups
+from gateway.telegram_bot_guard import initialize_guard, guarded_send, _bot_loop_guard_startup_ready
 
 from gateway.authz_mixin import _coerce_allow_set
 from agent.i18n import get_language, t
@@ -477,6 +478,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform.TELEGRAM)
         self._trusted_groups = TrustedGroups(self)
+        initialize_guard(self)
         extra = self.config.extra
         self._app: Optional[Application] = None
         self._seen_update_ids: dict = {}
@@ -2933,6 +2935,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         # Explicit connect() is the only operation allowed to reopen polling after a completed teardown.
         self._polling_teardown_started = False
         self._webhook_mode = False  # re-evaluated on every explicit connection
+        if not _bot_loop_guard_startup_ready(self):
+            return False
         if not TELEGRAM_AVAILABLE:
             logger.error("[%s] python-telegram-bot not installed. Run: pip install python-telegram-bot", self.name)
             self._set_fatal_error("missing_dependency", "python-telegram-bot not installed", retryable=False)
@@ -3363,6 +3367,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             tracked.add(task)
             task.add_done_callback(tracked.discard)
 
+    @guarded_send
     async def send(
         self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None) -> SendResult:
         """Send a message to a Telegram chat."""

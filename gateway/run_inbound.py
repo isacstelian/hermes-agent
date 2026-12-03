@@ -191,6 +191,9 @@ class GatewayInboundMixin(
             _slack_adapter = None
             with suppress(Exception):
                 _slack_adapter = self._intake_adapter_for(source)
+        if not getattr(event, "internal", False) and not self._telegram_bot_origin_allowed(event):
+            return None
+
         if (
             # See #51899.
             not is_internal
