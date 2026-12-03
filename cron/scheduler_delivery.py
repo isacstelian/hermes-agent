@@ -20,6 +20,7 @@ from typing import Any, List, Optional
 from gateway.inbound_reply_context import record_cron_delivery, recording_cron_delivery
 from gateway.outbound.targets import unknown_platform_error
 from cron import inbox as _inbox
+from cron.delivery.feedback import _emit_gateway_message_delivered, _cron_job_origin_log_suffix
 
 
 # Log-record parity with the origin module.
@@ -393,21 +394,6 @@ def _seed_cron_channel_session(
         return False
 
 
-def _cron_job_origin_log_suffix(job: dict) -> str:
-    """Secret-free provenance suffix (origin platform/chat/source-IP fields) for security warnings
-    about a bad stored ``context_from`` reference, where no live request object exists."""
-    origin = job.get("origin")
-    if not isinstance(origin, dict):
-        return ""
-    fields = []
-    for key in ("platform", "chat_id", "thread_id", "source_ip", "remote", "forwarded_for"):
-        value = origin.get(key)
-        if value is None:
-            continue
-        text = str(value).replace("\r", " ").replace("\n", " ").strip()
-        if text:
-            fields.append(f"origin_{key}={text[:200]!r}")
-    return " " + " ".join(fields) if fields else ""
 
 
 def _registry_entry(platform_name: str):
@@ -1443,9 +1429,8 @@ def _live_send_text(
             f"{t.where} was not found; delivered without thread_id",
             delivery_errors)
     if job.get("_gateway_message_delivered_hook"):
-        _emit_gateway_message_delivered(job, platform=t.platform_name, chat_id=t.chat_id,
-                                        thread_id=None if (send_raw_response or {}).get("thread_fallback") else route_thread_id,
-                                        message_id=delivered_message_id)
+        _emit_gateway_message_delivered(job, platform=t.platform_name, chat_id=t.chat_id, message_id=delivered_message_id,
+                                        thread_id=None if (send_raw_response or {}).get("thread_fallback") else route_thread_id)
     return True, False, delivered_message_id
 
 
@@ -1663,9 +1648,8 @@ def _deliver_standalone(
         delivery_errors.append(msg)
     logger.info("Job '%s': delivered to %s:%s", job["id"], t.platform_name, t.chat_id)
     if job.get("_gateway_message_delivered_hook"):
-        _emit_gateway_message_delivered(job, platform=t.platform_name, chat_id=t.chat_id,
-                                        thread_id=None if result.get("thread_fallback") else t.thread_id,
-                                        message_id=result.get("message_id"))
+        _emit_gateway_message_delivered(job, platform=t.platform_name, chat_id=t.chat_id, message_id=result.get("message_id"),
+                                        thread_id=None if result.get("thread_fallback") else t.thread_id)
     record_cron_delivery(t.platform_name, t.chat_id, content.strip(), result)  # replies to ANY chunk framed
     # Thread seeding only happens on the live lane, so no thread_seeded gate applies here.
     _maybe_mirror_cron_delivery(
@@ -2011,39 +1995,3 @@ from cron import scheduler_script as _script
 from cron.scheduler_delivery_standalone import (
     _queue_for_live_reconnect, _standalone_send)
 from cron import scheduler_delivery_unloaded as _unloaded
-
-
-def _emit_gateway_message_delivered(
-    job: dict,
-    *,
-    platform: str,
-    chat_id: Any,
-    thread_id: Any,
-    message_id: Any,
-) -> None:
-    '''Emit the confirmed Telegram cron-delivery observer, best-effort.'''
-    platform = str(platform).lower()
-    if platform != "telegram" or message_id in (None, ""):
-        return
-    try:
-        from hermes_cli.plugins import has_hook, invoke_hook
-        if not has_hook("gateway_message_delivered"):
-            return
-        execution_id = job.get("execution_id")
-        job_id = job.get("id")
-        if not execution_id or not job_id or chat_id is None:
-            return
-        invoke_hook(
-            "gateway_message_delivered",
-            source="cron",
-            execution_id=str(execution_id),
-            job_id=str(job_id),
-            platform=platform,
-            chat_id=str(chat_id),
-            thread_id=str(thread_id) if thread_id is not None else None,
-            message_id=str(message_id),
-        )
-    except Exception:
-        logger.debug("gateway_message_delivered hook failed", exc_info=True)
-
-

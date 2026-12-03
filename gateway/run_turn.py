@@ -38,7 +38,7 @@ from gateway.session import (
 )
 from gateway.session_transcript import TranscriptReadError
 from gateway.run_turn_bubble_cleanup import register_bubble_cleanup, settle_turn_senders
-from gateway.turn_context import TurnContext
+from gateway.turn_context import TurnContext, worker_reaper_kwargs
 from gateway.turn_lease import DEFAULT_LEASE_WAIT, TurnLeaseTimeoutError
 from hermes_constants import get_hermes_home_override
 from pathlib import Path
@@ -1318,14 +1318,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         from gateway.session_runtime_workers import start_turn_worker
         start_turn_worker(self, worker, agent_holder, _run_sync_with_timeout_lifecycle)
         return worker
-
     @staticmethod
     def _reaper_kwargs(worker: GatewayRunner._RunAgentWorker) -> dict:
         """Shared kwargs of the watchdog + timeout-reaper threads."""
-        return {
-            **{k: getattr(worker, k) for k in ("task_id", "process_baseline", "worker_done", "timeout_fired", "cleanup_lock")},
-            "is_still_current": worker.is_current,
-        }
+        return worker_reaper_kwargs(worker)
 
     @staticmethod
     def _agent_activity_summary(agent: Any) -> dict:

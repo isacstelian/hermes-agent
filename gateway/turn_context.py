@@ -128,3 +128,11 @@ class TurnContext:
     def bind_status_adapter(self, resolve: Callable[[], Any]) -> None:
         """Pin the adapter that answers the turn now, and keep *resolve* to re-ask at every send."""
         self._status_adapter_pinned, self._status_adapter_resolver = resolve(), resolve
+
+
+def worker_reaper_kwargs(worker) -> dict:
+    """Shared kwargs of the watchdog + timeout-reaper threads."""
+    return {
+        **{k: getattr(worker, k) for k in ("task_id", "process_baseline", "worker_done", "timeout_fired", "cleanup_lock")},
+        "is_still_current": worker.is_current,
+    }
