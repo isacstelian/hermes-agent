@@ -87,6 +87,8 @@ def test_stale_immutable_config_container_is_removed(monkeypatch):
                 ),
                 stderr="",
             )
+        if cmd[1] == "inspect":
+            return subprocess.CompletedProcess(cmd, 0, stdout="exited", stderr="")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     monkeypatch.setattr(docker_env.subprocess, "run", _run)
@@ -129,17 +131,26 @@ def test_pre_identity_label_container_blocks_unsafe_upgrade(monkeypatch):
     assert not any(cmd[1:4] == ["rm", "-f", "legacy-cid"] for cmd, _ in calls)
 
 
-def test_verified_persistent_legacy_container_is_migrated(monkeypatch):
+@pytest.mark.parametrize("exact_identity", [False, True], ids=["legacy-labels", "exact-labels-without-upstream-fingerprint"])
+def test_verified_persistent_legacy_container_is_migrated(monkeypatch, exact_identity):
     env, calls, mounts = _make_remote_persistent_legacy_env(
         monkeypatch, task_id="session/tenant"
     )
+
+    row = _legacy_container_row(env)
+    if exact_identity:
+        row = ("legacy-cid\told-cache-layout\toff\t"
+               f"{env._labels[docker_env._TASK_KEY_LABEL_KEY]}\t"
+               f"{env._labels[docker_env._PROFILE_KEY_LABEL_KEY]}\n")
 
     def _run(cmd, **kwargs):
         calls.append((list(cmd), kwargs))
         if cmd[1:3] == ["ps", "-a"]:
             return subprocess.CompletedProcess(
-                cmd, 0, stdout="" if "{{.State}}" in cmd[-1] else _legacy_container_row(env), stderr=""
+                cmd, 0, stdout="" if "{{.State}}" in cmd[-1] else row, stderr=""
             )
+        if cmd[1] == "inspect" and "hermes-environment" in " ".join(cmd):
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[1] == "inspect":
             return subprocess.CompletedProcess(
                 cmd, 0, stdout=json.dumps(mounts), stderr=""
@@ -565,3 +576,22 @@ def _legacy_container_row(env, container_id="legacy-cid"):
         f"{env._labels[docker_env._EGRESS_LABEL_KEY]}\t\t\n"
     )
 
+
+
+def test_running_mismatched_configuration_is_not_removed(monkeypatch):
+    monkeypatch.setattr(docker_env, "find_docker", lambda: "/usr/bin/docker")
+    calls = _mock_subprocess_run(monkeypatch)
+    env = _make_dummy_env(persist_across_processes=False)
+    calls.clear()
+    def run(cmd, **kwargs):
+        calls.append((list(cmd), kwargs))
+        if cmd[1] == "ps":
+            row = ("active-cid\tother-layout\toff\t"
+                   f"{env._labels[docker_env._TASK_KEY_LABEL_KEY]}\t"
+                   f"{env._labels[docker_env._PROFILE_KEY_LABEL_KEY]}\n")
+            return subprocess.CompletedProcess(cmd, 0, stdout=row, stderr="")
+        value = "current-fingerprint" if "hermes-environment" in " ".join(cmd) else "running"
+        return subprocess.CompletedProcess(cmd, 0, stdout=value, stderr="")
+    monkeypatch.setattr(docker_env.subprocess, "run", run)
+    env._remove_stale_config_containers("task", "default", "off", "new-layout")
+    assert not any(cmd[1] == "rm" for cmd, _ in calls)

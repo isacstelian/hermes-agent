@@ -211,7 +211,15 @@ class DockerMigration:
                 if egress_label == "off"
                 else actual_egress == egress_label
             )
+            if egress_matches:
+                upgraded = self._upgrade_exact_identity(container_id, task_label, profile_label)
+                if upgraded is not None:
+                    return upgraded
             if actual_mounts == mounts_label and egress_matches:
+                continue
+            state = self._inspect_value(container_id, "{{.State.Status}}")
+            if state not in {"exited", "created", "dead"}:
+                logger.info("Keeping an active Docker container with another configuration")
                 continue
             removed = subprocess.run(
                 [self.environment._docker_exe, "rm", "-f", container_id],
@@ -233,6 +241,30 @@ class DockerMigration:
                 container_id[:12],
             )
 
+
+    def _inspect_value(self, container_id, expression):
+        result = subprocess.run(
+            [self.environment._docker_exe, "inspect", "--format", expression, container_id],
+            capture_output=True, text=True, timeout=10, check=False, stdin=subprocess.DEVNULL)
+        if result.returncode != 0:
+            raise RuntimeError("could not verify existing Docker container configuration")
+        return result.stdout.strip()
+
+    def _upgrade_exact_identity(self, container_id, task_label, profile_label):
+        """The upstream environment label is new; preserve an old exact owner's writable layer."""
+        label = self._inspect_value(container_id, '{{index .Config.Labels "hermes-environment"}}')
+        if label not in {"", "<no value>"}:
+            return None
+        if not self._legacy_container_has_expected_mounts(container_id):
+            raise RuntimeError("legacy Docker managed mounts do not prove exact task/profile identity")
+        with self._legacy_migration_lock(task_label, profile_label) as locked:
+            if not locked:
+                raise RuntimeError("legacy Docker migration requires a filesystem lock")
+            existing = self.environment._find_reusable_container(
+                task_label, profile_label, self.environment._labels.get(_EGRESS_LABEL_KEY, "off"))
+            if existing is not None:
+                return existing
+            return self._migrate_legacy_container(container_id), "running"
 
     @contextmanager
     def _legacy_migration_lock(self, task_label: str, profile_label: str):
@@ -387,6 +419,8 @@ class DockerMigration:
                         "could not stop legacy Docker container "
                         f"{container_id[:12]}: {stopped.stderr.strip()}"
                     )
+            self.environment._labels["hermes-migrated-base"] = hashlib.sha256(
+                self.environment._image.encode()).hexdigest()[:32]
             label_args = []
             for key, value in self.environment._labels.items():
                 label_args.extend(["--label", f"{key}={value}"])

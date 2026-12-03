@@ -1011,7 +1011,7 @@ class DockerEnvironment(BaseEnvironment):
         # (nikolaik base -> hermes-sandbox:desktop) must not replace a sandbox someone has state in;
         # keep it and let the CLI / Screen pane ask. Same rule Modal (snapshot wins) and Daytona
         # (labeled sandbox wins) already apply.
-        actual_image = self._container_image(container_id)
+        actual_image = None if migrated else self._container_image(container_id)
         if actual_image is not None and actual_image != self._image:
             if not self._image_pinned:
                 logger.warning(
@@ -1402,6 +1402,11 @@ class DockerEnvironment(BaseEnvironment):
         """The image reference a container was created from (``Config.Image``: the tag as given
         to ``docker run``, so it compares directly with ``docker_image``), or ``None`` when
         inspection fails (callers then keep the container: a failed probe must not churn)."""
+        migrated = _docker_query(
+            [self._docker_exe, "inspect", "--format", '{{index .Config.Labels "hermes-migrated-base"}}', container_id],
+            timeout=10, fail="Docker migrated-image probe failed: %s", nonzero="Docker migrated-image probe returned %d: %s")
+        if migrated is not None and migrated.stdout.strip() == hashlib.sha256(self._image.encode()).hexdigest()[:32]:
+            return self._image
         result = _docker_query(
             [self._docker_exe, "inspect", "--format", "{{.Config.Image}}", container_id], timeout=10,
             fail="docker inspect Image failed: %s", nonzero="docker inspect Image returned %d: %s")
