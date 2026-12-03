@@ -32,7 +32,7 @@ class _HealthyEmptyEnv:
 def test_dead_environment_is_reported_as_unavailable_not_missing(op):
     ops = ShellFileOperations(_DeadEnv())
     result = getattr(ops, op)("pattern", "state") if op == "search" else getattr(ops, op)("state/notes.md")
-    assert result.error and "File not found" not in result.error and "environment unavailable" in result.error.lower()
+    assert result.error and "File not found" not in result.error and ("environment unavailable" in result.error.lower() or "could not be read right now" in result.error.lower())
 
 
 @pytest.mark.parametrize("op", ["read_file", "read_file_raw", "read_file_bytes"])

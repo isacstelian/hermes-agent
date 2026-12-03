@@ -887,7 +887,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
                 return self._read_file_missing(path, offset, limit)
             if marker == NOT_REGULAR_SENTINEL:
                 return self._not_regular_error(path)
-            if probe.exit_code != 0:
+            if probe.exit_code not in (0, 124):
                 reason = output.strip() or f"read probe exited with status {probe.exit_code}"
                 return ReadResult(error=f"File could not be read right now: {path}: {reason}")
             logger.debug(
