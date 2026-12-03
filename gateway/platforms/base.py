@@ -1090,8 +1090,8 @@ def _validated_delivery_path(raw_path, session_key: str, label: str,
     if not safe_path:
         reason = MEDIA_DROP_DENIED if exists else MEDIA_DROP_MISSING
         if dropped is not None:
-            dropped.append({"path": raw, "reason": reason,
-                            "detail": detail or ("denied by the delivery policy" if exists else "not found on this host")})
+            dropped.append({"path": raw, "reason": detail or (
+                "denied by the delivery policy" if exists else "not found on this host")})
         logger.warning("Skipping %s (%s): %s — %s", label, reason, _log_safe_path(raw),
                        detail or ("denied by the delivery policy" if exists else "not found on this host"))
     return safe_path
@@ -3128,7 +3128,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
     def filter_media_delivery_paths_with_drops(media_files, session_key: str = ""):
         dropped = []
         safe = BasePlatformAdapter.filter_media_delivery_paths(media_files, session_key, dropped)
-        return safe, [(Path(row["path"]).name, row["reason"], row["detail"]) for row in dropped]
+        return safe, [(Path(row["path"]).name,
+                       MEDIA_DROP_DENIED if _existing_regular_file(row["path"]) else MEDIA_DROP_MISSING,
+                       row["reason"]) for row in dropped]
 
     @staticmethod
     def filter_local_delivery_paths(file_paths, session_key: str = "") -> list[str]:
