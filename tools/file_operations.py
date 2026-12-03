@@ -684,17 +684,22 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         # A missing path ECHOES its sentinel: a non-zero exit with no sentinel means the shell itself did
         # not run (container still starting, removed out-of-band, transport down) — not a missing file.
         # Reporting that as "File not found" made the model trust a false negative for the whole session.
-        stat_result = self._exec(
-            f"if [ -f {arg} ]; then wc -c < {arg} 2>/dev/null; "
-            f"elif [ -e {arg} ] || [ -L {arg} ]; then echo {NOT_REGULAR_SENTINEL}; "
-            f"else echo {MISSING_SENTINEL}; fi")
+        try:
+            stat_result = self._exec(
+                f"if [ -f {arg} ]; then wc -c < {arg} 2>/dev/null; "
+                f"elif [ -e {arg} ] || [ -L {arg} ]; then echo {NOT_REGULAR_SENTINEL}; "
+                f"else echo {MISSING_SENTINEL}; fi")
+        except Exception as exc:
+            return 0, f"File could not be read right now: {path}: {exc}"
         stat_output = _strip_terminal_fence_leaks(stat_result.stdout).strip()
-        if stat_output == MISSING_SENTINEL:
+        status_line = stat_output.splitlines()[-1].strip() if stat_output else ""
+        if status_line == MISSING_SENTINEL:
             return 0, "missing"
-        if stat_output == NOT_REGULAR_SENTINEL:
+        if status_line == NOT_REGULAR_SENTINEL:
             return 0, "not_regular"
         if stat_result.exit_code != 0:
-            return 0, stat_result.cwd_error or "env_unavailable"
+            reason = stat_result.cwd_error or stat_output or f"size probe exited with status {stat_result.exit_code}"
+            return 0, f"File could not be read right now: {path}: {reason}"
         try:
             return int(stat_output), "ok"
         except ValueError:
@@ -866,16 +871,23 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         line_clamp_bytes = 4 * get_max_line_length() + 1
         end_line = offset + limit - 1
         sentinel = _new_sentinel(_READ_SENTINEL_PREFIX)
-        probe = self._exec(self._read_probe_cmd(path, offset, end_line, line_clamp_bytes, sentinel))
+        try:
+            probe = self._exec(self._read_probe_cmd(path, offset, end_line, line_clamp_bytes, sentinel))
+        except Exception as exc:
+            return ReadResult(error=f"File could not be read right now: {path}: {exc}")
         output = probe.stdout or ""
 
         if sentinel not in output:
             # Single-line replies: the path is missing or not a regular file.
-            marker = _strip_terminal_fence_leaks(output).strip()
+            lines = _strip_terminal_fence_leaks(output).strip().splitlines()
+            marker = lines[-1].strip() if lines else ""
             if marker == MISSING_SENTINEL:
                 return self._read_file_missing(path, offset, limit)
             if marker == NOT_REGULAR_SENTINEL:
                 return self._not_regular_error(path)
+            if probe.exit_code != 0:
+                reason = output.strip() or f"read probe exited with status {probe.exit_code}"
+                return ReadResult(error=f"File could not be read right now: {path}: {reason}")
             logger.debug(
                 "read_file: compound probe reply for %s has no sentinel "
                 "(exit %s, %d chars); falling back to sequential probes",
