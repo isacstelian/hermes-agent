@@ -633,6 +633,49 @@ class TestDelegateObservability(unittest.TestCase):
             self.assertNotIn("failure_reason", entry)
 
 
+    def test_batch_keeps_success_when_a_child_hits_a_storage_lock(self):
+        from run_agent import AIAgent
+
+        notice = "The turn was stopped because session storage was busy."
+        busy = MagicMock()
+        busy.run_conversation.return_value = {
+            "final_response": notice,
+            "error": notice,
+            "completed": False,
+            "failed": True,
+            "turn_exit_reason": "session_persistence_failed",
+            "failure_reason": "session_persistence_failed:locked",
+        }
+        success = MagicMock()
+        success.run_conversation.return_value = {
+            "final_response": "Found three results.",
+            "completed": True,
+        }
+
+        with patch("run_agent.AIAgent", side_effect=[busy, success]):
+            payload = json.loads(delegate_task(
+                tasks=[
+                    {"goal": "Summarize the first document"},
+                    {"goal": "Summarize the second document"},
+                ],
+                parent_agent=_make_mock_parent(),
+                background=False,
+            ))
+
+        first, second = sorted(payload["results"], key=lambda entry: entry["task_index"])
+        self.assertEqual(first["status"], "failed")
+        self.assertEqual(first["exit_reason"], "session_persistence_failed")
+        self.assertFalse(first["truncated"])
+        self.assertIsNone(first["summary"])
+        self.assertIn("session storage was busy", first["error"])
+        self.assertIn("retry the failed task on its own", first["error"].lower())
+        busy.run_conversation.assert_called_once()
+        self.assertEqual(second["status"], "completed")
+        self.assertEqual(second["summary"], "Found three results.")
+
+
+
+
 class TestDelegateFailedChildStatus(unittest.TestCase):
     """Honest status / exit_reason for failed subagents (issue #97655).
 

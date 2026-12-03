@@ -565,6 +565,8 @@ def _validate_child_output_schema(
     _output_schema = getattr(child, "_delegate_output_schema", None)
     if not isinstance(_output_schema, dict):
         return _SchemaOutcome(_output_schema, None, [], 0)
+    if result.get("turn_exit_reason") == "session_persistence_failed":
+        return _SchemaOutcome(_output_schema, False, [], 0)
     from agent.subagents.output_schema import append_output_contract, build_retry_message, validate_output
     _first_text = result.get("final_response") or ""
     _schema_valid, _schema_errors = validate_output(_first_text, _output_schema)
@@ -604,6 +606,9 @@ def _validate_child_output_schema(
             if not isinstance(_start, int):
                 _start = max((i for i, m in enumerate(_retry_messages) if m.get("role") == "user"), default=0)
             result["messages"] = _history + _retry_messages[_start:]
+        if _retry_result.get("turn_exit_reason") == "session_persistence_failed":
+            result.update(_retry_result)
+            return _SchemaOutcome(_output_schema, False, [], 1)
         _schema_valid, _schema_errors = validate_output(_retry_text, _output_schema)
     return _SchemaOutcome(_output_schema, _schema_valid, _schema_errors, 1)
 
@@ -645,7 +650,8 @@ def _build_result_entry(
     """Parent-visible result entry (status, exit_reason, tool trace, tokens, cost).
     ``status``/``exit_reason``/``truncated`` follow the ``_run_single_child`` contract; a structured failure always
     wins over the summary-presence heuristic (a fallback for legacy/mock results only)."""
-    summary = result.get("final_response") or ""
+    storage_failure = result.get("turn_exit_reason") == "session_persistence_failed"
+    summary = None if storage_failure else result.get("final_response") or ""
     # "(empty)" is run_agent's give-up sentinel after repeated empty LLM
     # responses (usually a transport bug) — a failure, not a success.
     usable_summary = bool(summary) and summary.strip() != "(empty)"
@@ -666,6 +672,8 @@ def _build_result_entry(
             status = exit_reason = "timeout"
             interrupt_note = (f"Subagent stopped making progress — no activity for {stale_after:g}s "
                               "(heartbeat stale threshold); it was stopped.")
+    elif storage_failure:
+        status, exit_reason = "failed", "session_persistence_failed"
     elif result.get("failed") or result.get("error"):
         # The loop returns the error text as final_response, which would otherwise read as "completed". Never report a
         # provider rejection as "max_iterations" — that is only truthful for real budget exhaustion.
@@ -712,7 +720,11 @@ def _build_result_entry(
     if _route is not None:
         entry["route"] = _route
     if status == "failed":
-        entry["error"] = result.get("error", "Subagent did not produce a response.")
+        entry["error"] = (
+            "The child stopped because session storage was busy. If the task is safe to rerun, "
+            "retry the failed task on its own after a short pause."
+            if result.get("failure_reason") == "session_persistence_failed:locked"
+            else result.get("error", "Subagent did not produce a response."))
         # Classified reason from the child loop (e.g. "rate_limit", "billing")
         # lets the parent tell a quota wall from a task error without parsing prose.
         _failure_reason = result.get("failure_reason")
@@ -746,7 +758,7 @@ def _build_result_entry(
     # A steer queued after the final assistant turn had no tool batch to land
     # in; name it so the parent sees it was MISSED rather than silently absorbed.
     _missed_steer = result.get("pending_steer")
-    if isinstance(_missed_steer, str) and _missed_steer.strip():
+    if isinstance(_missed_steer, str) and _missed_steer.strip() and not storage_failure:
         entry["missed_steer"] = _missed_steer
         _miss_note = ("[steer did not land — the subagent finished before it could " f"be delivered: {_missed_steer}]")
         entry["summary"] = f"{summary}\n\n{_miss_note}" if summary else _miss_note
