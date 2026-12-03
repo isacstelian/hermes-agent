@@ -19,7 +19,7 @@ from terminal_backends.backends import (
     _local_config_from_config,
     _ssh_config_from_config,
 )
-from terminal_backends.config import _quiet, _is_container_backend, _is_container_backend
+from terminal_backends.config import _quiet, _is_container_backend
 from terminal_backends.teardown_scope import owner_scope, wait_for_finalizers
 
 # Log-record parity with the origin module.

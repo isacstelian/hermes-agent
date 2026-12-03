@@ -25,7 +25,7 @@ from gateway.run import GatewayRunner
 from gateway.session import SessionSource, build_session_context
 from gateway.session_context import get_session_env
 from tests.waiting import async_wait_until
-from plugins.platforms.telegram import adapter as tg_adapter, telegram_media_fetch
+from plugins.platforms.telegram import adapter as tg_adapter
 from plugins.platforms.telegram.adapter import TelegramAdapter
 from plugins.platforms.telegram.update_admission import DEFAULT_MAX_CONCURRENT_UPDATES, PerChatUpdateProcessor
 
