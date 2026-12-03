@@ -8,6 +8,8 @@ or a temp file (local). Cohesive pieces live in sibling modules (``base_output``
 """
 
 import contextvars
+import base64
+import re
 import hashlib
 import logging
 import os
@@ -376,8 +378,111 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         raise skips settling its background processes (see ``cleanup_stops_processes``)."""
         ...
 
+    _base64_transfer_limit_bytes = 8 * 1024 * 1024
+
+    @property
+    def remote_home(self) -> str | None:
+        """Home directory on the machine where commands actually run, if known.
+
+        Used by delivery-path security checks to resolve ``~``-relative
+        credential locations (``~/.ssh``, ``~/.hermes/.env``) against the
+        backend filesystem. ``None`` means unknown, and callers must fall
+        back to conservative matching.
+        """
+        return getattr(self, "_remote_home", None)
+
+    def fetch_file_size(self, remote_path: str) -> int | None:
+        """Return the byte size of *remote_path* in the backend, or ``None``
+        when the path does not exist or is not a regular file.
+
+        Default transport: ``wc -c`` over the exec channel.
+        """
+        quoted = shlex.quote(remote_path)
+        result = self.execute(
+            f"[ -f {quoted} ] && wc -c < {quoted}",
+            rewrite_compound_background=False,
+        )
+        if int(result.get("returncode") or 0) != 0:
+            return None
+        # Take the last all-digit token so stray login-shell noise in the
+        # merged stdout/stderr stream can't corrupt the parse.
+        for token in reversed((result.get("output") or "").split()):
+            if token.isdigit():
+                return int(token)
+        return None
+
+    def fetch_file_metadata(self, remote_path: str) -> tuple[int, str] | None:
+        """Return ``(size, sha256)`` for one regular backend file.
+
+        Size and digest are produced by one shell probe so callers can detect
+        a file changing across a transfer by probing before and after it.
+        """
+        quoted = shlex.quote(remote_path)
+        result = self.execute(
+            f"test -f {quoted} && size=$(wc -c < {quoted}) && "
+            "if command -v sha256sum >/dev/null 2>&1; then "
+            f"digest=$(sha256sum {quoted} 2>/dev/null | awk '{{print $1}}'); "
+            "elif command -v shasum >/dev/null 2>&1; then "
+            f"digest=$(shasum -a 256 {quoted} 2>/dev/null | awk '{{print $1}}'); "
+            "elif command -v openssl >/dev/null 2>&1; then "
+            f"digest=$(openssl dgst -sha256 {quoted} 2>/dev/null | awk '{{print $NF}}'); "
+            "else exit 127; fi && "
+            "printf '%s %s\\n' \"$size\" \"$digest\"",
+            rewrite_compound_background=False,
+        )
+        if int(result.get("returncode") or 0) != 0:
+            return None
+        pattern = re.compile(r"^([0-9]+) ([0-9a-fA-F]{64})$")
+        for line in reversed((result.get("output") or "").splitlines()):
+            match = pattern.fullmatch(line.strip())
+            if match:
+                return int(match.group(1)), match.group(2).lower()
+        return None
+
+    def fetch_file_metadata_many(
+        self, remote_paths: Iterable[str]
+    ) -> dict[str, tuple[int, str] | None]:
+        """Return verified metadata for several backend files.
+
+        Backends with a high-latency control plane should override this with
+        one remote probe. The default preserves compatibility.
+        """
+        return {path: self.fetch_file_metadata(path) for path in remote_paths}
+
+    def put_file(self, local_source: str, remote_dest: str) -> None:
+        """Copy one host file into the backend via a capped base64 fallback.
+
+        Streaming backends should override this method. The cap is deliberate:
+        base64 expands the payload and ``execute`` carries it as an in-memory
+        string, so it is only a last-resort compatibility path.
+        """
+        source = Path(local_source)
+        try:
+            size = source.stat().st_size
+        except OSError as exc:
+            raise FileFetchError(f"could not read host file {local_source!r}") from exc
+        if not source.is_file():
+            raise FileFetchError(f"{local_source!r} is not a regular file")
+        if size > self._base64_transfer_limit_bytes:
+            raise FileFetchError(
+                f"{local_source!r} exceeds the base64 fallback limit "
+                f"of {self._base64_transfer_limit_bytes} bytes"
+            )
+
+        encoded = base64.b64encode(source.read_bytes()).decode("ascii")
+        result = self.execute(
+            f"base64 -d > {shlex.quote(remote_dest)}",
+            stdin_data=encoded,
+            timeout=_FETCH_TIMEOUT_SECONDS,
+            rewrite_compound_background=False,
+        )
+        if int(result.get("returncode") or 0) != 0:
+            raise FileFetchError(
+                f"could not write {remote_dest!r} in the backend"
+            )
+
     # --- File extraction (backend -> host) ---
-    def fetch_file(self, remote_path: str, local_dest: Path, *, max_bytes: int) -> None:
+    def fetch_file(self, remote_path: str, local_dest: Path, *, max_bytes: int = 8 * 1024 * 1024) -> None:
         """Copy a regular file out of the backend filesystem to ``local_dest`` on the host.
 
         One transport for every backend: base64 over the exec channel, bounded INSIDE the sandbox

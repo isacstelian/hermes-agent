@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -19,11 +20,13 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional
 
+from terminal_backends.artifacts.docker import DockerArtifacts
 from hermes_constants import get_hermes_home
-from terminal_backends.environment import BaseEnvironment, EnvironmentConnectionError, _SHELL_ENV_NAME_RE, get_sandbox_dir
+from terminal_backends.environment import BaseEnvironment, FileFetchError, EnvironmentConnectionError, _SHELL_ENV_NAME_RE, get_sandbox_dir
 from terminal_backends.config import (
     _host_path_key, _is_windows_drive_path, cwd_follows_host_mount, home_profile_name,
 )
@@ -685,6 +688,8 @@ class DockerEnvironment(BaseEnvironment):
         self._env = _normalize_env_dict(env)
         self._init_unset_passthrough_names: tuple[str, ...] = ()
         self._container_id: Optional[str] = None
+        self._container_generation = 0
+        self._artifact_transfer_lock = threading.RLock()
         self._init_env_values: dict[str, str] = {}
         self._workspace_dir: Optional[str] = None
         self._home_dir: Optional[str] = None
@@ -1053,6 +1058,73 @@ class DockerEnvironment(BaseEnvironment):
         logger.info("Started container %s (%s)", container_name, container_id[:12])
         return container_id
 
+    def fetch_file(self, remote_path, local_dest, max_bytes=None):
+        return DockerArtifacts(self).fetch_file(remote_path, local_dest, max_bytes)
+
+    def fetch_file_metadata_many(self, remote_paths):
+        return DockerArtifacts(self).fetch_file_metadata_many(remote_paths)
+
+    def put_file(self, local_source, remote_dest):
+        return DockerArtifacts(self).put_file(local_source, remote_dest)
+
+    def put_archive(self, local_archive, remote_dir):
+        return DockerArtifacts(self).put_archive(local_archive, remote_dir)
+
+    def publish_directory_atomic(self, source, destination):
+        return DockerArtifacts(self).publish_directory_atomic(source, destination)
+
+    def _host_path_for(self, container_path):
+        return DockerArtifacts(self)._host_path_for(container_path)
+
+    def _remove_local_transfer_target(self, path):
+        return DockerArtifacts(self)._remove_local_transfer_target(path)
+
+    def _fetch_file_with_cp_archive(self, container_path, local_dest, *, max_bytes):
+        return DockerArtifacts(self)._fetch_file_with_cp_archive(container_path, local_dest, max_bytes=max_bytes)
+
+    def _fetch_file_from_archive_command(self, command, container_path, local_dest, *, max_bytes, transport):
+        return DockerArtifacts(self)._fetch_file_from_archive_command(command, container_path, local_dest, max_bytes=max_bytes, transport=transport)
+
+    def _fetch_file_with_tar(self, container_path, local_dest, max_bytes=None):
+        return DockerArtifacts(self)._fetch_file_with_tar(container_path, local_dest, max_bytes)
+
+    def _remove_remote_transfer_target(self, remote_path):
+        return DockerArtifacts(self)._remove_remote_transfer_target(remote_path)
+
+    def _put_file_with_tar(self, local_source, remote_dest):
+        return DockerArtifacts(self)._put_file_with_tar(local_source, remote_dest)
+
+    @property
+    def container_generation(self) -> int:
+        """Monotonic identity snapshot for artifact/lifecycle consumers."""
+        return self._container_generation
+
+
+    @contextmanager
+    def artifact_session(self, expected_generation: int | None):
+        """Disable transparent recreation during one verified transfer."""
+        lock = getattr(self, "_artifact_transfer_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._artifact_transfer_lock = lock
+        active = getattr(self, "_artifact_session_state", None)
+        if active is None:
+            active = threading.local()
+            self._artifact_session_state = active
+        with lock:
+            previous = getattr(active, "expected_generation", None)
+            if (
+                expected_generation is not None
+                and self._container_generation != expected_generation
+            ):
+                raise FileFetchError("Docker container generation changed")
+            active.expected_generation = expected_generation
+            try:
+                yield
+            finally:
+                active.expected_generation = previous
+
+
     # --- Env forwarding ---
     def _docker_client_env(self, values: dict[str, str]) -> dict[str, str] | None:
         """Env for the docker-client subprocess carrying forwarded values (pairs with name-only
@@ -1135,6 +1207,9 @@ class DockerEnvironment(BaseEnvironment):
         """Recreate a container removed out-of-band: label-based reuse first (another process
         may have recreated it), else a fresh one from the saved image/run-args. False when
         recovery fails so the caller surfaces the original error."""
+        active = getattr(self, "_artifact_session_state", None)
+        if active is not None and getattr(active, "expected_generation", None) is not None:
+            return False
         logger.warning("Container %s appears to be gone — attempting recovery", (self._container_id or "")[:12])
         self._container_id = None
 
@@ -1187,6 +1262,7 @@ class DockerEnvironment(BaseEnvironment):
             result.get("returncode", 0) != 0
             and self._is_container_gone(result.get("output", ""))
             and self._persist_across_processes
+            and getattr(getattr(self, "_artifact_session_state", None), "expected_generation", None) is None
             and self._recreate_container()):
             result = super().execute(command, cwd, **kwargs)
         return result
