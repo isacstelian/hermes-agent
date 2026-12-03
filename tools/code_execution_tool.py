@@ -657,6 +657,9 @@ def _run_remote_per_call(env, env_type: str, code: str, effective_task_id: str,
     tool_errors = tool_errors_since(tool_call_log)
     if tool_errors:
         result["tool_errors"] = tool_errors
+    if any(entry.get("transfer_failed") for entry in tool_call_log):
+        result["status"] = "error"
+        result["error"] = "; ".join(entry["error"] for entry in tool_call_log if entry.get("transfer_failed"))
     if status == "timeout":
         _apply_timeout(result, f"Script timed out after {timeout}s and was killed.")
         logger.warning("execute_code (remote) timed out after %ss (limit %ss) with %d tool calls",
@@ -684,10 +687,20 @@ def _execute_remote(code: str, task_id: Optional[str], enabled_tools: Optional[l
     with _call_in_flight(_resolve_container_task_id(effective_task_id)):
         exec_start = time.monotonic()
         try:
-            py_check = env.execute("command -v python3 >/dev/null 2>&1 && echo OK", cwd="/", timeout=15)
-            if "OK" not in py_check.get("output", ""):
-                return _error_result(f"Python 3 is not available in the {env_type} terminal "
-                                     "environment. Install Python to use execute_code with remote backends.")
+            py_check = env.execute(
+                "if command -v python3 >/dev/null 2>&1; then echo HERMES_PYTHON3_FOUND; "
+                "else echo HERMES_PYTHON3_MISSING; fi", cwd="/", timeout=15)
+            probe_code = py_check.get("returncode", -1)
+            probe_lines = (py_check.get("output") or "").splitlines()
+            if probe_code != 0 or "HERMES_PYTHON3_FOUND" not in probe_lines:
+                if probe_code == 0 and "HERMES_PYTHON3_MISSING" in probe_lines:
+                    error = (f"Python 3 was not found on PATH in the {env_type} terminal environment. "
+                             "Install Python 3 or add it to PATH before retrying execute_code.")
+                else:
+                    reason = "timed out" if probe_code == 124 else ("returned no result" if probe_code == 0 else f"failed (backend exit code {probe_code})")
+                    error = (f"Python 3 check {reason} in the {env_type} backend. "
+                             "Check Python 3 with terminal in the same environment, then retry execute_code.")
+                return _error_result(error)
             # Session-kernel path: one persistent kernel per owner on the
             # run-to-completion transport. Spawn failure falls OPEN to the per-call
             # path below so a degraded remote host never blocks execution.

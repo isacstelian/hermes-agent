@@ -18,6 +18,7 @@ import pytest
 import json
 import os
 import socket
+import subprocess
 import time
 
 os.environ["TERMINAL_ENV"] = "local"
@@ -146,7 +147,7 @@ class TestExecuteCodeRemoteTempDir(unittest.TestCase):
             def execute(self, command, cwd=None, timeout=None):
                 self.commands.append((command, cwd, timeout))
                 if "command -v python3" in command:
-                    return {"output": "OK\n", "returncode": 0}
+                    return {"output": "HERMES_PYTHON3_FOUND\n", "returncode": 0}
                 if "python3 script.py" in command:
                     return {"output": "hello\n", "returncode": 0}
                 return {"output": "", "returncode": 0}
@@ -197,7 +198,7 @@ class TestExecuteCodeRemoteTempDir(unittest.TestCase):
             def execute(self, command, cwd=None, timeout=None):
                 self.commands.append((command, cwd, timeout))
                 if "command -v python3" in command:
-                    return {"output": "OK\n", "returncode": 0}
+                    return {"output": "HERMES_PYTHON3_FOUND\n", "returncode": 0}
                 if "python3 script.py" in command:
                     return {"output": "hello\n", "returncode": 0}
                 return {"output": "", "returncode": 0}
@@ -250,7 +251,7 @@ class TestRemoteSharedHostLockdown(unittest.TestCase):
             def execute(self, command, cwd=None, timeout=None):
                 self.commands.append((command, cwd, timeout))
                 if "command -v python3" in command:
-                    return {"output": "OK\n", "returncode": 0}
+                    return {"output": "HERMES_PYTHON3_FOUND\n", "returncode": 0}
                 if "python3 script.py" in command:
                     return {"output": "hello\n", "returncode": 0}
                 return {"output": "", "returncode": 0}
@@ -925,7 +926,7 @@ class TestHeadTailTruncation(unittest.TestCase):
             def execute(self, command, cwd=None, timeout=None):
                 self.commands.append((command, cwd, timeout))
                 if "command -v python3" in command:
-                    return {"output": "OK\n", "returncode": 0}
+                    return {"output": "HERMES_PYTHON3_FOUND\n", "returncode": 0}
                 if "python3 script.py" in command:
                     return {"output": "HEAD\n" + ("x" * 80_000) + "\nTAIL\n", "returncode": 0}
                 return {"output": "", "returncode": 0}
@@ -968,7 +969,7 @@ class TestHeadTailTruncation(unittest.TestCase):
 
             def execute(self, command, cwd=None, timeout=None):
                 if "command -v python3" in command:
-                    return {"output": "OK\n", "returncode": 0}
+                    return {"output": "HERMES_PYTHON3_FOUND\n", "returncode": 0}
                 if "python3 script.py" in command:
                     return {"output": ("HEAD\n" + secret + "\n\x1b[31m"
                                        + ("x" * 80_000) + "\x1b[0m\nTAIL\n"),
@@ -1115,3 +1116,97 @@ class TestRpcTokenAuthorization(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize(
+    "probe_result, expected_error, recovery_hint",
+    [
+        ({"returncode": 124, "output": ""}, "Python 3 check timed out", "same environment"),
+        ({"returncode": 125, "output": "HERMES_PYTHON3_FOUND\n"}, "Python 3 check failed (backend exit code 125)", "same environment"),
+        ({"returncode": 0, "output": ""}, "Python 3 check returned no result", "same environment"),
+        (
+            {"returncode": 0, "output": "HERMES_PYTHON3_MISSING\n"},
+            "Python 3 was not found on PATH",
+            "Install Python 3",
+        ),
+    ],
+)
+def test_remote_python_probe_diagnostics(
+    tmp_path, monkeypatch, probe_result, expected_error, recovery_hint
+):
+    env = MagicMock()
+    env.get_temp_dir.return_value = str(tmp_path)
+    env.execute.return_value = probe_result
+    monkeypatch.setattr("tools.code_execution_tool._get_or_create_env", lambda _: (env, "docker"))
+
+    result = json.loads(_execute_remote("print('hello')", "python-probe", ["terminal"]))
+
+    assert result["status"] == "error"
+    assert result["tool_calls_made"] == 0
+    assert expected_error in result["error"]
+    assert recovery_hint in result["error"]
+    assert not any("python3 script.py" in call.args[0] for call in env.execute.call_args_list)
+
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("parallel, fail_publish", [(False, False), (True, False), (True, True)])
+def test_remote_web_extract_batch_reports_each_response(tmp_path, monkeypatch, parallel, fail_publish):
+    class ShellBackend:
+        def get_temp_dir(self):
+            return str(tmp_path)
+
+        def execute(self, command, cwd=None, timeout=None, stdin_data=None):
+            if fail_publish and "base64 -d" in command and "/res_" in command and len(stdin_data or "") > 1000:
+                return {"output": "temporary write failed", "returncode": 1}
+            result = subprocess.run(
+                ["/bin/sh", "-c", command], cwd=cwd, timeout=timeout,
+                capture_output=True, text=True, input=stdin_data, check=False,
+            )
+            return {"output": result.stdout + result.stderr, "returncode": result.returncode}
+
+    monkeypatch.setattr("tools.code_kernel_remote.execute_in_remote_kernel", lambda *a, **k: None)
+    calls = []
+
+    def web_extract(name, args, task_id=None, **kwargs):
+        assert name == "web_extract"
+        group = args["urls"][0]
+        calls.append(group)
+        text = "Ședință " * 1600 if group == "large" else "ok"
+        return json.dumps({"results": [{"content": text}] * (4 if group == "large" else 1)})
+
+    monkeypatch.setattr("tools.code_execution_tool._get_or_create_env", lambda _: (ShellBackend(), "docker"))
+    monkeypatch.setattr("tools.code_execution_tool._load_config", lambda: {"timeout": 15, "max_tool_calls": 6})
+    monkeypatch.setattr("tools.calls.handle_function_call", web_extract)
+    code = f"""
+import threading
+from hermes_tools import web_extract
+
+def worker(group):
+    result = web_extract(urls=[group])
+    if 'error' in result:
+        print(group, 'error')
+    else:
+        print(group, sum(len(page['content']) for page in result['results']))
+
+workers = [threading.Thread(target=worker, args=(group,), daemon=True) for group in ('large', 'small')]
+for thread in workers:
+    thread.start()
+    if not {parallel!r}:
+        thread.join(timeout=3)
+for thread in workers:
+    thread.join(timeout=3)
+"""
+    result = json.loads(_execute_remote(code, "test-batch", ["web_extract"]))
+    assert "small 2" in result["output"], result
+    assert sorted(calls) == ["large", "small"], result
+    assert result["tool_calls_made"] == 2
+    assert result["exit_code"] == 0
+    if fail_publish:
+        assert "large error" in result["output"], result
+        assert result["status"] == "error"
+        assert "web_extract" in result["error"]
+    else:
+        assert "large 51200" in result["output"], result
+        assert result["status"] == "success", result
+

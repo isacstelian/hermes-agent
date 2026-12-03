@@ -244,6 +244,10 @@ def _rpc_poll_loop(env, rpc_dir: str, task_id: str, tool_call_log: list, tool_ca
                     logger.debug("RPC request with malformed seq in %s", req_file)
                     env.execute(f"rm -f {quoted_req_file}", cwd="/", timeout=5)
                     continue
+                # Consume before dispatch: a failed result transfer must never repeat side effects.
+                removed = env.execute(f"rm -f {quoted_req_file}", cwd="/", timeout=5)
+                if removed.get("returncode", 1) != 0:
+                    continue
                 tool_result = _handle_rpc_request(
                     request, allowed_tools=allowed_tools, tool_call_counter=tool_call_counter,
                     max_tool_calls=max_tool_calls, dispatch=dispatch, tool_call_log=tool_call_log,
@@ -251,9 +255,18 @@ def _rpc_poll_loop(env, rpc_dir: str, task_id: str, tool_call_log: list, tool_ca
                 )
                 # Atomic (tmp + rename) and owner-only; results carry tool output
                 # on a shared-host backend.
-                _remote_write(env, f"{rpc_dir}/res_{seq:06d}", tool_result,
-                              atomic=True, timeout=60)
-                env.execute(f"rm -f {quoted_req_file}", cwd="/", timeout=5)
+                response_path = f"{rpc_dir}/res_{seq:06d}"
+                try:
+                    _remote_write(env, response_path, tool_result, atomic=True, timeout=60, check=True)
+                except Exception:
+                    error = f"Could not transfer response for tool '{request.get('tool', '')}'; the tool was executed and must not be replayed blindly."
+                    tool_call_log.append({"tool": request.get("tool", ""), "error": error, "transfer_failed": True})
+                    try:
+                        _remote_write(env, response_path, tool_error(error), atomic=True, timeout=60, check=True)
+                    except Exception:
+                        logger.warning("Could not transfer remote RPC failure diagnostic", exc_info=True)
+                        stop_event.set()
+
         except Exception as e:
             if not stop_event.is_set():
                 logger.debug("RPC poll error: %s", e, exc_info=True)

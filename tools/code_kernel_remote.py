@@ -454,6 +454,9 @@ def _run_attached_cell(kernel: RemoteKernel, key: tuple, code: str, *, env, task
     kernel.execution_count = kernel_info["execution_count"] = int(cell_payload.get("execution_count", 0) or 0)
     if cell_status in ("ok", "exit"):
         result["status"] = "success"
+    if any(entry.get("transfer_failed") for entry in tool_call_log):
+        result["status"] = "error"
+        result["error"] = "; ".join(entry["error"] for entry in tool_call_log if entry.get("transfer_failed"))
     result["stdout_clipped"] = bool(cell_payload.get("stdout_clipped"))
     result["stderr_clipped"] = bool(cell_payload.get("stderr_clipped"))
     if state_reset:
