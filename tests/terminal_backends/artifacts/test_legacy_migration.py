@@ -528,6 +528,7 @@ def test_migrated_replacement_preserves_state_before_reuse(
         lambda *_args: ("replacement-cid", state),
     )
     calls = _mock_subprocess_run(monkeypatch)
+    monkeypatch.setattr(docker_env.DockerEnvironment, "_container_network_mode", lambda *_: "bridge")
 
     env = _make_dummy_env(task_id=f"migrated-{state}")
 

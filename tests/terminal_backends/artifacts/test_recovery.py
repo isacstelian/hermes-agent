@@ -78,6 +78,7 @@ def test_recreate_container_increments_generation(monkeypatch):
         docker_env._EGRESS_LABEL_KEY: "off",
     }
     env._find_reusable_container = lambda *_args: ("replacement-cid", "running")
+    env._container_network_mode = lambda _container_id: "bridge"
     env._snapshot_ready = True
     env._container_image = lambda _cid: None
     env.init_session = lambda: None
@@ -132,6 +133,7 @@ def test_concurrent_dead_execs_recover_once_without_blanking_handle(monkeypatch,
     from terminal_backends.environment import BaseEnvironment
     monkeypatch.setattr(BaseEnvironment, "execute", execute)
     monkeypatch.setattr(env, "_container_image", lambda _cid: None)
+    monkeypatch.setattr(env, "_container_network_mode", lambda _cid: "bridge")
     monkeypatch.setattr(docker_env.subprocess, "run", run)
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [pool.submit(env.execute, "echo ok") for _ in range(2)]

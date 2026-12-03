@@ -958,6 +958,8 @@ def _mock_subprocess_run_with_reuse(monkeypatch, ps_state: str | None,
                     stdout=f"reused-cid\t{ps_state}\n",
                     stderr="",
                 )
+            if sub == "inspect" and ".HostConfig.NetworkMode" in cmd[3]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="bridge\n", stderr="")
             if sub == "start":
                 if not start_succeeds:
                     # Real subprocess.run with check=True raises on non-zero exit;
@@ -1079,6 +1081,8 @@ def test_reuse_probe_format_is_podman_compatible(monkeypatch):
                         cmd, 0, stdout="podman-cid\trunning\n", stderr="",
                     )
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if sub == "inspect" and ".HostConfig.NetworkMode" in cmd[3]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="bridge\n", stderr="")
             if sub == "run":
                 return subprocess.CompletedProcess(cmd, 0, stdout="fresh-cid\n", stderr="")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")

@@ -166,6 +166,8 @@ def test_concurrent_identical_identity_reuses_single_container(monkeypatch):
                 stdout=f"{winner}\trunning\n",
                 stderr="",
             )
+        if command[1] == "inspect" and ".HostConfig.NetworkMode" in command[3]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="bridge\n", stderr="")
         if command[1] == "run":
             name = command[command.index("--name") + 1]
             with state_lock:
@@ -267,8 +269,10 @@ def test_persistent_docker_run_oserror_reprobes_and_reuses_winner(monkeypatch):
             if not reuse_probe:
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
             reuse_probes += 1
-            stdout = "" if reuse_probes == 1 else "winner-cid\trunning\toff\n"
+            stdout = "" if reuse_probes == 1 else "winner-cid\trunning\n"
             return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+        if command[1] == "inspect" and ".HostConfig.NetworkMode" in command[3]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="bridge\n", stderr="")
         if command[1] == "run":
             raise OSError("docker client disappeared")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -305,8 +309,10 @@ def test_persistent_failed_created_container_is_preserved_without_ownership(
             if not reuse_probe:
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
             reuse_probes += 1
-            stdout = "" if reuse_probes == 1 else "created-cid\tcreated\toff\n"
+            stdout = "" if reuse_probes == 1 else "created-cid\tcreated\n"
             return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+        if command[1] == "inspect" and ".HostConfig.NetworkMode" in command[3]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="bridge\n", stderr="")
         if command[1] == "run":
             raise subprocess.CalledProcessError(
                 125, cmd, output="", stderr="daemon unavailable"
