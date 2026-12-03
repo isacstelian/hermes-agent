@@ -4,6 +4,12 @@ import json
 import os
 import shlex
 import subprocess
+import io
+import tarfile
+from pathlib import Path
+import json
+import logging
+import shlex
 from unittest.mock import MagicMock
 
 import pytest
@@ -457,3 +463,213 @@ class TestRealSSHBackend:
         assert _run(f"wc -c < {shlex.quote(path)}")["output"].strip() == str(len(content.encode()))
         read = json.loads(read_file_tool(path, task_id="ssh_test"))
         assert "beta: ünïcödé ✓" in read["content"], read
+
+
+class TestRemoteHermesBase:
+
+    @pytest.fixture(autouse=True)
+    def _mock_connection(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.setattr(ssh_env.shutil, "which", lambda _name: "/usr/bin/ssh")
+        monkeypatch.setattr(SSHEnvironment, "_establish_connection", lambda self: None)
+        monkeypatch.setattr(SSHEnvironment, "_detect_remote_home", lambda self: "/home/testuser")
+        monkeypatch.setattr(SSHEnvironment, "init_session", lambda self: None)
+        monkeypatch.setattr(ssh_env, "FileSyncManager", MagicMock())
+        monkeypatch.setattr(
+            ssh_env, "run_capture",
+            MagicMock(return_value=subprocess.CompletedProcess([], 0, stderr=b"")),
+        )
+        monkeypatch.setattr(ssh_env.subprocess, "run", MagicMock(return_value=subprocess.CompletedProcess([], 0, stderr=b"")))
+
+    @pytest.mark.parametrize("value, expected_base", [
+        (None, "/home/testuser/.hermes"),
+        (".hermes-sandbox/junior-dev", "/home/testuser/.hermes-sandbox/junior-dev"),
+        ("/srv/hermes-sandbox", "/srv/hermes-sandbox"),
+        (".hermes-sandbox/./junior-dev/../junior-dev/", "/home/testuser/.hermes-sandbox/junior-dev"),
+        ("/srv/./hermes-sandbox/../hermes-sandbox/", "/srv/hermes-sandbox"),
+        ("/srv/hermes sandbox", "/srv/hermes sandbox"),
+    ])
+    def test_configured_base_used_for_all_sync_paths(self, monkeypatch, tmp_path,
+                                                   value, expected_base):
+        from hermes_cli import config
+
+        if value is not None:
+            (tmp_path / "config.yaml").write_text(
+                json.dumps({"terminal": {"ssh_hermes_dir": value}}), encoding="utf-8",
+            )
+        load_config = MagicMock(wraps=config.load_config)
+        monkeypatch.setattr(config, "load_config", load_config)
+
+        env = SSHEnvironment(host="example.com", user="testuser")
+        mkdir_cmd = ssh_env.run_capture.call_args.args[0][-1]
+        assert shlex.split(mkdir_cmd) == [
+            "mkdir", "-p", expected_base,
+            f"{expected_base}/skills", f"{expected_base}/credentials", f"{expected_base}/cache",
+        ]
+
+        iter_files = MagicMock(return_value=[])
+        monkeypatch.setattr(ssh_env, "iter_sync_files", iter_files)
+        manager_kwargs = ssh_env.FileSyncManager.call_args.kwargs
+        manager_kwargs["get_files_fn"]()
+        iter_files.assert_called_once_with(expected_base)
+
+        files = []
+        for directory in ("skills", "credentials", "cache"):
+            source = tmp_path / f"{directory}.txt"
+            source.write_text(directory, encoding="utf-8")
+            files.append((str(source), f"{expected_base}/{directory}/sample.txt"))
+
+        def fake_popen(cmd, **kwargs):
+            if cmd[0] == "tar":
+                staging = Path(cmd[cmd.index("-C") + 1])
+                for directory in ("skills", "credentials", "cache"):
+                    assert (staging / directory / "sample.txt").read_text(encoding="utf-8") == directory
+            proc = MagicMock()
+            proc.returncode = 0
+            proc.poll.return_value = 0
+            proc.communicate.return_value = (b"", b"")
+            proc.stderr.read.return_value = b""
+            return proc
+
+        popen = MagicMock(side_effect=fake_popen)
+        monkeypatch.setattr(ssh_env.subprocess, "Popen", popen)
+        manager_kwargs["bulk_upload_fn"](files)
+        assert shlex.split(ssh_env.run_capture.call_args.args[0][-1]) == [
+            "mkdir", "-p", f"{expected_base}/cache",
+            f"{expected_base}/credentials", f"{expected_base}/skills",
+        ]
+        assert popen.call_args.args[0][-1] == (
+            f"tar xf - --no-overwrite-dir -C {shlex.quote(expected_base)}"
+        )
+
+        manager_kwargs["bulk_download_fn"](tmp_path / "download.tar")
+        assert ssh_env.subprocess.run.call_args.args[0][-1] == (
+            f"tar cf - --exclude='*.sock' -C / {shlex.quote(expected_base.lstrip('/'))}"
+        )
+        assert env._remote_hermes_base == expected_base
+        assert env.agent_visible_cache_base() == expected_base
+        load_config.assert_called_once_with()
+
+    @pytest.mark.parametrize("value", [
+        "", "/", "//", "/srv/..", "../x", "..", "nested/../../x",
+        "../testuser-other/x", "bad\npath", "bad\rpath", "bad\x00path", 123,
+    ])
+    def test_invalid_directory_falls_back_with_warning(self, tmp_path, caplog, value):
+        (tmp_path / "config.yaml").write_text(
+            json.dumps({"terminal": {"ssh_hermes_dir": value}}), encoding="utf-8",
+        )
+
+        with caplog.at_level(logging.WARNING, logger=ssh_env.__name__):
+            env = SSHEnvironment(host="example.com", user="testuser")
+
+        assert env._remote_hermes_base == "/home/testuser/.hermes"
+        assert ssh_env.ssh_shell_hermes_base() == "~/.hermes"
+        assert any(
+            record.levelno == logging.WARNING
+            and "terminal.ssh_hermes_dir" in record.message
+            and ".hermes" in record.message
+            for record in caplog.records
+        )
+
+    @pytest.mark.parametrize("empty_config", [None, {}, {"terminal": None}])
+    def test_missing_config_falls_back(self, monkeypatch, empty_config):
+        monkeypatch.setattr("hermes_cli.config.load_config", lambda: empty_config)
+        env = SSHEnvironment(host="example.com", user="testuser")
+        assert env._remote_hermes_base == "/home/testuser/.hermes"
+        assert ssh_env.ssh_shell_hermes_base() == "~/.hermes"
+
+    def test_config_loading_exception_falls_back(self, monkeypatch):
+        monkeypatch.setattr(
+            "hermes_cli.config.load_config", MagicMock(side_effect=OSError("cannot read config")),
+        )
+        env = SSHEnvironment(host="example.com", user="testuser")
+        assert env._remote_hermes_base == "/home/testuser/.hermes"
+        assert ssh_env.ssh_shell_hermes_base() == "~/.hermes"
+
+    @pytest.mark.parametrize("config_text", ["", "terminal:\n  ssh_hermes_dir: null\n"])
+    def test_default_preserves_remote_home_trailing_slash(self, monkeypatch, tmp_path, config_text):
+        (tmp_path / "config.yaml").write_text(config_text, encoding="utf-8")
+        monkeypatch.setattr(SSHEnvironment, "_detect_remote_home", lambda self: "/home/fixture/")
+
+        env = SSHEnvironment(host="example.com", user="testuser")
+
+        assert env._remote_hermes_base == "/home/fixture//.hermes"
+        assert env.agent_visible_cache_base() == "/home/fixture//.hermes"
+
+    def test_yaml_null_uses_default_without_warning(self, tmp_path, caplog):
+        (tmp_path / "config.yaml").write_text(
+            "terminal:\n  ssh_hermes_dir: null\n", encoding="utf-8",
+        )
+
+        with caplog.at_level(logging.WARNING, logger=ssh_env.__name__):
+            env = SSHEnvironment(host="example.com", user="testuser")
+            shell_base = ssh_env.ssh_shell_hermes_base()
+
+        assert env._remote_hermes_base == "/home/testuser/.hermes"
+        assert shell_base == "~/.hermes"
+        assert not any(
+            record.levelno >= logging.WARNING and record.name == ssh_env.__name__
+            for record in caplog.records
+        )
+
+    @pytest.mark.parametrize("value, expected_base", [
+        (None, "~/.hermes"),
+        (".hermes-sandbox/junior-dev", "~/.hermes-sandbox/junior-dev"),
+        (".hermes-sandbox/./junior-dev/../junior-dev/", "~/.hermes-sandbox/junior-dev"),
+        ("/srv/x", "/srv/x"),
+        ("/srv/./x/../x/", "/srv/x"),
+    ])
+    def test_shell_base_without_connection(self, monkeypatch, tmp_path, value, expected_base):
+        if value is not None:
+            (tmp_path / "config.yaml").write_text(
+                json.dumps({"terminal": {"ssh_hermes_dir": value}}), encoding="utf-8",
+            )
+        connect = MagicMock(side_effect=AssertionError("must not connect"))
+        monkeypatch.setattr(SSHEnvironment, "_establish_connection", connect)
+
+        assert ssh_env.ssh_shell_hermes_base() == expected_base
+        connect.assert_not_called()
+
+    @pytest.mark.parametrize("value, expected_base", [
+        (".hermes-sandbox/junior-dev", "/home/testuser/.hermes-sandbox/junior-dev"),
+        ("/srv/hermes-sandbox", "/srv/hermes-sandbox"),
+    ])
+    def test_configured_base_syncs_back_with_real_manager(self, monkeypatch, tmp_path, request,
+                                                        value, expected_base):
+        from terminal_backends.file_sync import FileSyncManager
+
+        (tmp_path / "config.yaml").write_text(
+            json.dumps({"terminal": {"ssh_hermes_dir": value}}), encoding="utf-8",
+        )
+        skill = tmp_path / "skills" / "demo" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("original skill", encoding="utf-8")
+        monkeypatch.setattr("terminal_backends.credential_files.get_credential_file_mounts", lambda: [])
+        monkeypatch.setattr(ssh_env, "FileSyncManager", FileSyncManager)
+        uploaded = []
+        upload = MagicMock(side_effect=lambda files: uploaded.extend((Path(src).read_text(), dest) for src, dest in files))
+        monkeypatch.setattr(SSHEnvironment, "_ssh_bulk_upload", upload)
+
+        env = SSHEnvironment(host="example.com", user="testuser")
+        # Break the callback cycle before subprocess mocks are restored.
+        request.addfinalizer(lambda: setattr(env, "_sync_manager", None))
+        assert ("original skill", f"{expected_base}/skills/demo/SKILL.md") in uploaded
+
+        def download(cmd, **kwargs):
+            assert cmd[-1] == f"tar cf - --exclude='*.sock' -C / {expected_base.lstrip('/')}"
+            with tarfile.open(fileobj=kwargs["stdout"], mode="w") as archive:
+                for name, data in {
+                    "SKILL.md": b"edited skill",
+                    "new.txt": b"new remote file",
+                }.items():
+                    info = tarfile.TarInfo(f"{expected_base.lstrip('/')}/skills/demo/{name}")
+                    info.size = len(data)
+                    archive.addfile(info, io.BytesIO(data))
+            return subprocess.CompletedProcess([], 0, stderr=b"")
+
+        monkeypatch.setattr(ssh_env.subprocess, "run", download)
+        env.cleanup()
+
+        assert skill.read_text(encoding="utf-8") == "edited skill"
+        assert (skill.parent / "new.txt").read_text(encoding="utf-8") == "new remote file"
+

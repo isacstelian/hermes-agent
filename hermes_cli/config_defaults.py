@@ -283,6 +283,7 @@ DEFAULT_CONFIG = {
     },
 
     "terminal": {
+        "ssh_hermes_dir": None,
         "backend": "local",
         "modal_mode": "auto",
         # Remote-backend connection-class failures (SSH host unreachable, Docker daemon down):

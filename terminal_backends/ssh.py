@@ -4,6 +4,7 @@ import contextlib
 import hashlib
 import logging
 import os
+import posixpath
 import shlex
 import shutil
 import stat
@@ -88,6 +89,44 @@ def _open_control_dir() -> tuple[Path, bool]:
     return Path(tempfile.mkdtemp(prefix="hssh-", dir=min(roots, key=len))), True
 
 
+def _validated_ssh_hermes_dir() -> str | None:
+    """Read and normalize terminal.ssh_hermes_dir; None selects the default."""
+    try:
+        from hermes_cli.config import load_config
+        value = ((load_config() or {}).get("terminal") or {}).get("ssh_hermes_dir")
+    except Exception:
+        return None
+    if value is None:
+        return None
+
+    if isinstance(value, str) and value and not any(c in value for c in ("\x00", "\n", "\r")):
+        normalized = posixpath.normpath(value)
+        escapes_home = not value.startswith("/") and (
+            normalized == ".." or normalized.startswith("../")
+        )
+        if normalized.lstrip("/") and not escapes_home:
+            return normalized
+
+    logger.warning("SSH: invalid terminal.ssh_hermes_dir; using default .hermes")
+    return None
+
+
+def _get_remote_hermes_base(remote_home: str) -> str:
+    """Resolve the SSH sync directory from terminal.ssh_hermes_dir."""
+    directory = _validated_ssh_hermes_dir()
+    if directory is None:
+        return f"{remote_home}/.hermes"
+    return posixpath.normpath(posixpath.join(remote_home, directory))
+
+
+def ssh_shell_hermes_base() -> str:
+    """Resolve the shell-visible SSH sync directory without connecting."""
+    directory = _validated_ssh_hermes_dir()
+    if directory is None:
+        return "~/.hermes"
+    return directory if posixpath.isabs(directory) else f"~/{directory}"
+
+
 class SSHEnvironment(BaseEnvironment):
     """Run commands on a remote machine over SSH.
 
@@ -136,14 +175,18 @@ class SSHEnvironment(BaseEnvironment):
             return
         self._remote_home_detected = False
         self._remote_home = self._detect_remote_home()
+        self._remote_hermes_base = _get_remote_hermes_base(self._remote_home)
         if sync_files:
             self._ensure_remote_dirs()
             self._sync_manager = FileSyncManager(
-                get_files_fn=lambda: iter_sync_files(f"{self._remote_home}/.hermes"),
+                get_files_fn=lambda: iter_sync_files(self._remote_hermes_base),
                 upload_fn=self._scp_upload, delete_fn=self._ssh_delete,
                 bulk_upload_fn=self._ssh_bulk_upload, bulk_download_fn=self._ssh_bulk_download)
             self._sync_manager.sync(force=True)
         self.init_session()
+
+    def agent_visible_cache_base(self) -> str:
+        return self._remote_hermes_base
 
     def _control_socket_for(self, send_env: tuple[str, ...]) -> Path:
         """One ControlMaster per SendEnv name-set, beside the plain target socket: a mux master only
@@ -219,7 +262,7 @@ class SSHEnvironment(BaseEnvironment):
 
     def _ensure_remote_dirs(self) -> None:
         """Create base ~/.hermes directory tree on remote in one SSH call."""
-        base = f"{self._remote_home}/.hermes"
+        base = self._remote_hermes_base
         self._run_ssh(quoted_mkdir_command([base, f"{base}/skills", f"{base}/credentials", f"{base}/cache"]),
                       timeout=10)
 
@@ -237,7 +280,7 @@ class SSHEnvironment(BaseEnvironment):
         connection to remote ``tar x``, after a single batched ``mkdir -p``."""
         if not files:
             return
-        base = f"{self._remote_home}/.hermes"
+        base = self._remote_hermes_base
         parents = unique_parent_dirs(files)
         if parents:
             self._run_ssh_checked(quoted_mkdir_command(parents), 30, "remote mkdir failed",
@@ -304,7 +347,7 @@ class SSHEnvironment(BaseEnvironment):
         """Download remote .hermes/ as a tar archive."""
         # Tar from / with the full path so archive entries keep absolute paths
         # (home/user/.hermes/skills/f.py), matching _pushed_hashes keys.
-        rel_base = f"{self._remote_home}/.hermes".lstrip("/")
+        rel_base = self._remote_hermes_base.lstrip("/")
         # Live sockets inside .hermes (gateway.sock and friends) cannot be archived: tar prints
         # "socket ignored" and some builds exit 2, which failed every sync-back and left a
         # multi-GB temp tar behind on each retry. Exclude them up front.

@@ -3534,3 +3534,8 @@ in MCP request metadata under `ai.hermes/current-attachments`. Text follow-ups c
 file list, and queued media rebinds it to the new message. MCP application refusals keep
 their error text and reset consecutive transport failures; transport failures still open
 the circuit breaker.
+
+Magic SSH sync: `terminal.ssh_hermes_dir` defaults to unset (`~/.hermes` on the remote).
+An absolute value selects that remote directory; a relative value is resolved under the
+remote user's home. Sync upload/download, skill paths and generated-image cache paths use
+the same root. Invalid paths fall back to `.hermes` with a warning.

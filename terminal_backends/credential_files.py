@@ -413,7 +413,10 @@ def to_agent_visible_cache_path(host_path: str, container_base: str = "/root/.he
     (#76577 gap).
     """
     backend = _terminal_backend()
-    if backend in _HOME_RELATIVE_BACKENDS:
+    if backend == "ssh":
+        from terminal_backends.ssh import ssh_shell_hermes_base
+        container_base = ssh_shell_hermes_base()
+    elif backend in _HOME_RELATIVE_BACKENDS:
         container_base = "~/.hermes"
     elif backend not in ("docker", "modal"):
         try:
