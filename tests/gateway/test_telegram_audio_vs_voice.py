@@ -1,14 +1,14 @@
 """
-Tests for #24870 — Telegram: audio file attachments must NOT be routed to STT.
+Tests for #24870 — Telegram: voice and audio files enter STT.
 
 Telegram distinguishes three kinds of audio payloads:
   - message.voice  → Opus/OGG voice message  → STT pipeline
-  - message.audio  → audio file attachment   → file path note, NOT STT
+  - message.audio  → audio file attachment   → STT pipeline
   - message.document (audio mime) → generic file route
 
 These tests confirm that:
   1. MessageType.VOICE events still flow through the STT pipeline.
-  2. MessageType.AUDIO events bypass STT and get a file-path context note instead.
+  2. MessageType.AUDIO events also enter STT.
   3. Mixed media lists (voice + audio) split correctly.
 """
 
@@ -80,33 +80,32 @@ async def test_voice_message_still_transcribed():
 
 
 # ---------------------------------------------------------------------------
-# 2. AUDIO file attachment bypasses STT
+# 2. AUDIO file attachment enters STT
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_audio_attachment_context_note_format():
-    """Context note for audio file attachments should include the file path and guidance."""
+    """Audio file attachments should be transcribed before reaching the agent."""
     runner = _make_runner(stt_enabled=True)
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="1", chat_type="dm")
     event = _audio_event("/tmp/cache_12345_my_song.mp3")
 
     with patch(
         "speech.transcription.transcriber.transcribe_audio",
-        side_effect=AssertionError("must not be called"),
-    ):
-        with patch(
-            "terminal_backends.credential_files.to_agent_visible_cache_path",
-            side_effect=lambda p: p,
-        ):
-            result = await runner._prepare_inbound_message_text(
-                event=event,
-                source=source,
-                history=[],
-            )
+        return_value={"success": True, "transcript": "song transcript", "provider": "openai"},
+    ) as mock_transcribe:
+        result = await runner._prepare_inbound_message_text(
+            event=event,
+            source=source,
+            history=[],
+        )
 
-    # STT must not run (transcribe_audio raises); the agent sees the file path.
-    assert "my_song.mp3" in result
+    mock_transcribe.assert_called_once_with("/tmp/cache_12345_my_song.mp3", None, "gateway")
+    assert "song transcript" in result
+    assert "audio file attachment" not in result.lower()
+
+
 
 
 # ---------------------------------------------------------------------------

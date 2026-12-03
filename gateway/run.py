@@ -2343,9 +2343,9 @@ def _event_media_is_audio(event, index: int) -> bool:
 def _event_media_is_stt_input(event, index: int) -> bool:
     """Audio entering auto-STT; a VOICE message's photo/PDF never does (unknown/octet-stream MIME follows VOICE)."""
     mtype, mime = getattr(event, "message_type", None), _event_media_type_at(event, index).lower()
-    if mtype in {MessageType.AUDIO, MessageType.DOCUMENT}:
+    if mtype == MessageType.DOCUMENT:
         return False
-    return mime.startswith("audio/") or (mtype == MessageType.VOICE and mime in {"", "application/octet-stream"})
+    return mime.startswith("audio/") or (mtype in {MessageType.VOICE, MessageType.AUDIO} and mime in {"", "application/octet-stream"})
 
 
 def _event_media_is_video(event, index: int) -> bool:
