@@ -202,3 +202,40 @@ async def test_post_stream_success_sends_no_notice(tmp_path):
 
     adapter.send_document.assert_awaited_once()
     adapter.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extension", ["pdf", "ogg", "mp4"])
+async def test_post_stream_failed_file_upload_gets_notice(tmp_path, extension):
+    adapter = _stream_adapter()
+    result = SendResult(success=False, error="upload rejected")
+    for name in ("send_document", "send_voice", "send_video"):
+        getattr(adapter, name).return_value = result
+    attachment = tmp_path / f"report.{extension}"
+    attachment.write_bytes(b"attachment")
+    await GatewayRunner._deliver_media_from_response(
+        _fake_runner(), f"MEDIA:{attachment}", _event(), adapter, thread_metadata={})
+    assert any("Couldn't deliver" in call.kwargs["content"] for call in adapter.send.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_partially_failed_album_gets_notice():
+    adapter = _CapturingAdapter()
+    adapter._keep_typing = _hold_typing
+    adapter.send_multiple_images = AsyncMock(return_value=SendResult(
+        success=True, message_id="first", raw_response={"failed": [(1, "upload rejected")]}))
+    await _deliver(adapter, "![one](https://example.com/one.png) ![two](https://example.com/two.png)")
+    assert any("Couldn't deliver the image attachment" in sent["content"] for sent in adapter.sent)
+
+
+@pytest.mark.asyncio
+async def test_legacy_filter_override_remains_supported(tmp_path):
+    class LegacyAdapter(_CapturingAdapter):
+        def filter_media_delivery_paths(self, paths, session_key=""):
+            return BasePlatformAdapter.filter_media_delivery_paths(paths, session_key)
+
+    adapter = LegacyAdapter()
+    attachment = tmp_path / "report.pdf"
+    attachment.write_bytes(b"pdf")
+    await _deliver(adapter, f"MEDIA:{attachment}")
+    assert adapter.documents == [str(attachment)]

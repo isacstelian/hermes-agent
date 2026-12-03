@@ -1,11 +1,14 @@
 """Finite background tasks launched by the gateway /bg command."""
 
+import asyncio
 from contextlib import suppress
 import logging
 import os
 from typing import Optional
 
 from agent.i18n import t
+from gateway.artifacts.delivery import task_scope, format_drop_notice, batch_failed, notify_batch_failure
+from gateway.media_fetch import acquire_media_delivery_lease, stage_inbound_media
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.session import SessionSource
@@ -26,10 +29,15 @@ class GatewayBackgroundMixin:
         media_types: Optional[list[str]] = None,
     ) -> None:
         """Profile-scoping wrapper around the background agent task (mirrors ``_run_agent``)."""
-        with self._profile_scope_for_source(source):
-            return await self._run_background_task_inner(
-                prompt, source, task_id, event_message_id, media_urls, media_types,
-            )
+        with self._profile_scope_for_source(source), task_scope(task_id):
+            lease = acquire_media_delivery_lease(task_id)
+            try:
+                return await self._run_background_task_inner(
+                    prompt, source, task_id, event_message_id, media_urls, media_types,
+                )
+            finally:
+                if lease is not None:
+                    lease.release()
 
     async def _run_background_task_inner(
         self, prompt: str, source: SessionSource, task_id: str,
@@ -68,13 +76,18 @@ class GatewayBackgroundMixin:
 
             # Enrich the prompt with image descriptions (same as the main flow).
             enriched_prompt = prompt
+            if media_urls:
+                failures = await asyncio.to_thread(stage_inbound_media, list(media_urls), task_id)
+                if failures:
+                    names = ", ".join(name for name, _ in failures[:3])
+                    enriched_prompt = f"[Attachment staging failed for {names}; those files are unavailable.]\n\n" + enriched_prompt
             image_paths = [
                 path for i, path in enumerate(media_urls)
                 if (media_types[i] if i < len(media_types) else "").startswith("image/")
             ]
             if image_paths:
                 try:
-                    enriched_prompt = await self._enrich_message_with_vision(prompt, image_paths)
+                    enriched_prompt = await self._enrich_message_with_vision(enriched_prompt, image_paths)
                 except Exception as e:
                     logger.warning("Background task vision enrichment failed: %s", e, exc_info=True)
 
@@ -132,10 +145,13 @@ class GatewayBackgroundMixin:
             images, media_files, text_content = [], [], ""
             if response:
                 media_files, response = adapter.extract_media(response)
-                media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files)
+                dropped = []
+                media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files, dropped=dropped)
                 from gateway.platforms.docker_media_paths import hand_back_unreadable_media
                 await hand_back_unreadable_media([p for p, _ in media_files])
                 images, text_content = adapter.extract_images(response)
+                if dropped:
+                    text_content = (text_content + "\n\n" + format_drop_notice(dropped)).strip()
             if text_content:
                 await adapter.send(chat_id=source.chat_id, content=header + text_content, metadata=_thread_metadata)
             elif not images and not media_files:
@@ -143,19 +159,24 @@ class GatewayBackgroundMixin:
                     chat_id=source.chat_id, content=header + t("gateway.background.no_response"), metadata=_thread_metadata,
                 )
             for image_url, alt_text in (images or []):
-                with suppress(Exception):
-                    await adapter.send_image(
+                try:
+                    delivered = await adapter.send_image(
                         chat_id=source.chat_id, image_url=image_url, caption=alt_text, metadata=_thread_metadata,
                     )
+                    if batch_failed(delivered):
+                        await notify_batch_failure(adapter, source.chat_id, _thread_metadata)
+                except Exception:
+                    logger.warning("Background image delivery failed", exc_info=True)
+                    await notify_batch_failure(adapter, source.chat_id, _thread_metadata)
             # Route each media file by type (voice bubble / video / image / document), as the
             # streaming + kanban paths do.
             from gateway.platforms.base import should_send_media_as_audio as _should_send_media_as_audio
             from gateway.run_notifications import _IMAGE_EXTS, _VIDEO_EXTS
             for media_path, _is_voice in (media_files or []):
                 _ext = os.path.splitext(media_path)[1].lower()
-                with suppress(Exception):
+                try:
                     if _should_send_media_as_audio(source.platform, _ext, _is_voice):
-                        await adapter.send_voice(
+                        delivered = await adapter.send_voice(
                             chat_id=source.chat_id, audio_path=media_path, metadata=_thread_metadata,
                             is_voice=_is_voice,
                         )
@@ -165,7 +186,14 @@ class GatewayBackgroundMixin:
                             else (adapter.send_image_file, "image_path") if _ext in _IMAGE_EXTS
                             else (adapter.send_document, "file_path")
                         )
-                        await sender(chat_id=source.chat_id, metadata=_thread_metadata, **{key: media_path})
+                        delivered = await sender(chat_id=source.chat_id, metadata=_thread_metadata, **{key: media_path})
+                    if batch_failed(delivered):
+                        await adapter.send(chat_id=source.chat_id, content=format_drop_notice([
+                            {"path": media_path, "reason": "upload failed"}]), metadata=_thread_metadata)
+                except Exception:
+                    logger.warning("Background attachment delivery failed", exc_info=True)
+                    await adapter.send(chat_id=source.chat_id, content=format_drop_notice([
+                        {"path": media_path, "reason": "upload failed"}]), metadata=_thread_metadata)
 
         except Exception:
             logger.exception("Background task %s failed", task_id)
