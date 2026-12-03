@@ -670,4 +670,3 @@ class TestRemoteHermesBase:
 
         assert skill.read_text(encoding="utf-8") == "edited skill"
         assert (skill.parent / "new.txt").read_text(encoding="utf-8") == "new remote file"
-

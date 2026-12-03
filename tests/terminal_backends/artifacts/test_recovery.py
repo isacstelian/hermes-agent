@@ -166,5 +166,3 @@ def test_failed_recovery_keeps_previous_handle(monkeypatch):
     assert env._recreate_container() is False
     assert env._container_id == previous_id
     assert env.container_generation == generation
-
-

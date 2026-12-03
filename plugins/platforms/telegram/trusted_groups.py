@@ -387,5 +387,3 @@ class TrustedGroups:
                 redact_sensitive_text(str(exc), force=True),
             )
             return
-
-

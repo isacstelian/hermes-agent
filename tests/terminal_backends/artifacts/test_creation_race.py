@@ -324,5 +324,3 @@ def test_persistent_failed_created_container_is_preserved_without_ownership(
 
     assert excinfo.value.stderr == "daemon unavailable"
     assert not any(cmd[1:2] == ["rm"] for cmd, _ in calls)
-
-

@@ -119,5 +119,3 @@ def test_sandbox_read_missing_file_with_shell_warning(mock_env, tmp_path, method
     assert result.error == f"File not found: {path}"
     if method != "read_file_bytes":
         assert str(tmp_path / "present.txt") in result.similar_files
-
-

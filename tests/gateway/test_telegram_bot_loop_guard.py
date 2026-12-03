@@ -462,7 +462,7 @@ def test_successful_adapter_send_result_records_outbound_depth() -> None:
     adapter = object.__new__(TelegramAdapter)
     adapter._bot_loop_guard = guard
 
-    _record_bot_loop_guard_send(adapter, 
+    _record_bot_loop_guard_send(adapter,
         SendResult(success=True, message_id="901"),
         chat_id=CHAT_ID,
         reply_to=None,
@@ -506,7 +506,7 @@ def test_outbound_metadata_anchor_records_reply_depth() -> None:
         9_999_999.0,
     )
 
-    _record_bot_loop_guard_send(adapter, 
+    _record_bot_loop_guard_send(adapter,
         SendResult(success=True, message_id="901"),
         chat_id=CHAT_ID,
         reply_to=None,

@@ -495,5 +495,3 @@ class DockerMigration:
                         temporary_image,
                         exc,
                     )
-
-

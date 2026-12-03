@@ -70,4 +70,3 @@ async def extract_response_content(self, response: str, event: MessageEvent, ses
             text_content = _recovered
     return footer_onto_photo_caption(self, _ExtractedResponse(text_content=text_content, images=images, media_files=media_files,
         local_files=local_files, force_document_attachments=force_document, pre_extract=pre_extract), _IMAGE_EXTS)  # #74547
-

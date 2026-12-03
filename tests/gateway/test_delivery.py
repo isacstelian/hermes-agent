@@ -530,5 +530,3 @@ async def test_gateway_message_before_send_ignores_ineligible_keyboard(monkeypat
 
     assert "telegram_inline_keyboard" not in (adapter.calls[0]["metadata"] or {})
     invoke.assert_not_called()
-
-

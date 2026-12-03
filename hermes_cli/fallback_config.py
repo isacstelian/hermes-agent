@@ -199,4 +199,3 @@ def cli_fallback_chain(config: dict) -> list[dict]:
     # Set by the scheduler on the selected script's child process only.
     policy = get_weekly_provider_policy(config) if os.environ.get(WEEKLY_SCRIPT_ENV) == "1" else {}
     return weekly_fallback_chain(config, policy)
-

@@ -372,5 +372,3 @@ async def test_pending_steer_clears_current_attachment_and_message_id(monkeypatc
     assert first["ai.hermes/current-attachments"]["message_id"] == "first-1"
     assert first["ai.hermes/current-attachments"]["files"][0]["path"] == str(first_path)
     assert steered is None
-
-

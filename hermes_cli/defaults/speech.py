@@ -140,5 +140,3 @@ STT_DEFAULTS = {
         # optional "base_url" key overrides DEEPINFRA_BASE_URL for STT only
     },
 }
-
-

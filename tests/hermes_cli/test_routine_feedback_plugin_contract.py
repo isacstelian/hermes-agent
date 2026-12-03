@@ -31,4 +31,3 @@ def test_plugin_context_reports_hook_support():
 
     assert ctx.supports_hook("telegram_callback_query") is True
     assert ctx.supports_hook("future_hook") is False
-

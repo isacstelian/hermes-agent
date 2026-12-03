@@ -96,5 +96,3 @@ async def _handle_plugin_callback_query(
     except Exception:
         logger.debug("telegram_callback_query hook failed", exc_info=True)
     return False
-
-

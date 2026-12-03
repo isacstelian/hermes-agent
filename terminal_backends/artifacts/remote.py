@@ -265,5 +265,3 @@ def stage_remote_auto_inputs(self) -> None:
             raise RuntimeError(
                 f"Docker remote input staging failed for {container_path}: {exc}"
             ) from exc
-
-

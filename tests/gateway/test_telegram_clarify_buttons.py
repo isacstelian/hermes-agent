@@ -536,5 +536,3 @@ async def test_native_update_prompt_is_not_dispatched_to_plugin(monkeypatch, tmp
 
     invoke.assert_not_called()
     assert (tmp_path / ".update_response").read_text() == "y"
-
-

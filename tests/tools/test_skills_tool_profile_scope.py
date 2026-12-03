@@ -109,4 +109,3 @@ def test_sandbox_skill_dir_matches_mount(tmp_path, monkeypatch):
             if backend == "docker" else str(external_skill)
         )
         assert external_result["skill_dir"] == external_expected
-

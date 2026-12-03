@@ -630,4 +630,3 @@ async def test_gateway_stop_honors_container_persist_mode(
     assert terminal_tool._last_activity == {}
     assert terminal_tool._environment_leases == {}
     assert terminal_tool._pending_environment_cleanup == {}
-

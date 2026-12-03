@@ -803,5 +803,3 @@ def test_multiple_sanitized_roots_remain_available(tmp_path):
 
     assert (safe_first / "SKILL.md").read_text() == "# first"
     assert (safe_second / "SKILL.md").read_text() == "# second"
-
-

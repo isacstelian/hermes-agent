@@ -705,5 +705,3 @@ def test_tool_error_resets_consecutive_transport_errors(monkeypatch, tmp_path):
         assert "srv" not in mcp_tool._server_breaker_opened_at
     finally:
         _cleanup(mcp_tool, "srv")
-
-

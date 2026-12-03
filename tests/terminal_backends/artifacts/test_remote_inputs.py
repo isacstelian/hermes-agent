@@ -430,5 +430,3 @@ def test_remote_shared_container_key_reuses_named_volumes_across_profiles(monkey
         ]
 
     assert named_mounts(run_commands[0]) == named_mounts(run_commands[1])
-
-

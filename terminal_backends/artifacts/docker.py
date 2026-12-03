@@ -221,7 +221,7 @@ class DockerArtifacts:
                     "exec-tar pull of %r failed — using capped base64 fallback",
                     remote_path,
                 )
-                BaseEnvironment.fetch_file(self.environment, 
+                BaseEnvironment.fetch_file(self.environment,
                     remote_path, local_dest, max_bytes=fallback_limit
                 )
                 return
@@ -685,4 +685,3 @@ class DockerArtifacts:
             raise FileFetchError(
                 f"exec-tar push to {remote_dest!r} failed: {exc}"
             ) from exc
-

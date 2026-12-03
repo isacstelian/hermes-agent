@@ -236,4 +236,3 @@ def test_postprocess_does_not_publish_unavailable_remote_docker_path(
 
     assert result == {"success": True, "image": str(image_path)}
     assert "remote daemon unavailable" in caplog.text
-

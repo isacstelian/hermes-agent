@@ -562,4 +562,3 @@ def test_collapsed_task_cleanup_preserves_shared_environment(monkeypatch, task_i
     cleanup_vm(task_id, force_remove=True)
     assert get_active_env(task_id) is None
     env.cleanup.assert_called_once()
-

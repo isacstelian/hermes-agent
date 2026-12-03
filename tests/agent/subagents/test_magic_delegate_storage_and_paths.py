@@ -69,4 +69,3 @@ def test_sandbox_dispatch_transcripts(tmp_path, monkeypatch):
                 host_path = Path(path)
             assert host_path.is_file()
         assert result["results"][0]["live_transcript"] == paths[0]
-

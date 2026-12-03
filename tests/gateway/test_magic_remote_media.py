@@ -487,5 +487,3 @@ class TestFilterUsesTheFetch:
         assert safe == []
         assert env.fetched == []
         assert dropped and dropped[0][1] == "denied"
-
-

@@ -66,5 +66,3 @@ def test_archive_push_reopens_after_buffered_validation(monkeypatch, tmp_path):
     env.put_archive(str(archive_path), "/root/.hermes/skills")
 
     assert consumed and consumed[0].startswith(b"skill.txt")
-
-

@@ -52,4 +52,3 @@ def _emit_gateway_message_delivered(
         )
     except Exception:
         logger.debug("gateway_message_delivered hook failed", exc_info=True)
-

@@ -163,4 +163,3 @@ async def test_failed_error_notification_result_is_logged(caplog):
 
     assert "Failed to send error notification to user" in caplog.text
     assert "terminal Telegram send failure" in caplog.text
-

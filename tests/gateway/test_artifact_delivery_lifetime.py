@@ -270,5 +270,3 @@ class TestSandboxLookupUsesTheAgentSessionId:
 
         assert acquired == [session_id]
         assert released == [session_id]
-
-
