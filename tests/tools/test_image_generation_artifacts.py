@@ -179,7 +179,7 @@ def test_postprocess_bridges_generated_image_into_remote_docker(monkeypatch, tmp
     monkeypatch.setenv("HERMES_HOME", str(hermes_home))
     monkeypatch.setattr(image_generation_tool, "_active_terminal_env", lambda _task_id: env)
     monkeypatch.setattr(
-        "terminal_backends.artifacts.bridge.ArtifactBridge",
+        "tools.image_generation_tool.ArtifactBridge",
         FakeArtifactBridge,
     )
 
@@ -224,7 +224,7 @@ def test_postprocess_does_not_publish_unavailable_remote_docker_path(
         lambda _task_id: DockerEnvironment(),
     )
     monkeypatch.setattr(
-        "terminal_backends.artifacts.bridge.ArtifactBridge",
+        "tools.image_generation_tool.ArtifactBridge",
         FailingArtifactBridge,
     )
 

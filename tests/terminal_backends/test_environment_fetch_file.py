@@ -146,7 +146,7 @@ class TestDockerFetchFile:
         env = self._make_env()
         dest = tmp_path / "out.xlsx"
 
-        def fake_run(cmd, capture_output=None, text=None, timeout=None, stdin=None):
+        def fake_run(cmd, capture_output=None, text=None, timeout=None, stdin=None, check=False):
             assert cmd[:3] == ["docker", "cp", "-L"]
             assert cmd[3] == "cafebabe1234:/root/raport.xlsx"
             Path(cmd[4]).write_bytes(b"copied")
@@ -169,7 +169,7 @@ class TestDockerFetchFile:
         env = self._make_env()
         dest = tmp_path / "raport.xlsx"
 
-        def fake_run(cmd, capture_output=None, text=None, timeout=None, stdin=None):
+        def fake_run(cmd, capture_output=None, text=None, timeout=None, stdin=None, check=False):
             return subprocess.CompletedProcess(
                 cmd, 1, stdout="",
                 stderr="Error response from daemon: Could not find the file "
@@ -242,7 +242,7 @@ class TestDockerFetchFile:
     def test_docker_cp_miss_with_no_exec_read_still_raises(self, tmp_path):
         env = self._make_env()
 
-        def fake_run(cmd, capture_output=None, text=None, timeout=None, stdin=None):
+        def fake_run(cmd, capture_output=None, text=None, timeout=None, stdin=None, check=False):
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no such file")
 
         env._fetch_file_with_tar = Mock(
@@ -257,7 +257,7 @@ class TestDockerFetchFile:
         env = self._make_env()
         dest = tmp_path / "out"
 
-        def fake_run(cmd, capture_output=None, text=None, timeout=None, stdin=None):
+        def fake_run(cmd, capture_output=None, text=None, timeout=None, stdin=None, check=False):
             Path(cmd[4]).mkdir()
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 

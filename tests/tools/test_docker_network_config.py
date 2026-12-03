@@ -72,6 +72,7 @@ def _reuse_guard_harness(
     Returns the list of docker commands issued.
     """
     commands = []
+    monkeypatch.setattr(docker_env.DockerEnvironment, "_remove_stale_config_containers", lambda *a: None)
 
     def fake_run(cmd, *args, **kwargs):
         commands.append(cmd)
@@ -85,7 +86,7 @@ def _reuse_guard_harness(
             # Matches the egress-aware reuse probe: with egress off the
             # format string is ID\tState\tEgressLabel and docker renders a
             # missing label as "<no value>".
-            Result.stdout = "existing-container-id\trunning\t<no value>\n"
+            Result.stdout = "existing-container-id\trunning\n"
         elif len(cmd) > 1 and cmd[1] == "inspect":
             # Two probes share `inspect`: image identity (must match for reuse) and network mode.
             Result.stdout = f"{existing_image}\n" if ".Config.Image" in cmd[3] else f"{existing_mode}\n"

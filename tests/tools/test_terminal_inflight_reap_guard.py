@@ -30,7 +30,7 @@ class _ReapingEnv:
     def execute(self, command, cwd=None, timeout=None, **kwargs):
         _sweep_after_long_call()
         self.cleaned_mid_call = self.cleaned
-        return {"output": "OK", "returncode": 0}
+        return {"output": "HERMES_PYTHON3_FOUND" if "command -v python3" in command else "OK", "returncode": 0}
 
 
 def _sweep_after_long_call():

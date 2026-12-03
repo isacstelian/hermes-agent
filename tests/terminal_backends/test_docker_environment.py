@@ -808,6 +808,10 @@ def test_labels_attribute_populated_after_init(monkeypatch):
 
     labels = dict(env._labels)
     environment_label = labels.pop("hermes-environment")
+    assert labels.pop("hermes-network") == "default"
+    assert re.fullmatch(r"[0-9a-f]{32}", labels.pop("hermes-task-key"))
+    assert re.fullmatch(r"[0-9a-f]{32}", labels.pop("hermes-profile-key"))
+    assert re.fullmatch(r"[0-9a-f]{16}", labels.pop("hermes-mounts"))
     assert labels == {
         "hermes-agent": "1",
         "hermes-task-id": "abc",
@@ -831,6 +835,7 @@ def test_reuse_probe_filters_on_environment_fingerprint(monkeypatch, tmp_path, c
     def reuse_filters():
         return tuple(
             arg for cmd, _ in calls if isinstance(cmd, list) and cmd[1] == "ps"
+            and any(str(value).startswith("label=hermes-environment=") for value in cmd)
             for arg in cmd if arg.startswith("label=")
         )
 
@@ -879,7 +884,8 @@ def test_shared_container_key_replaces_profile_identity(monkeypatch, tmp_path):
     assert a._labels["hermes-profile"] != "research"
     assert a._labels["hermes-profile"].startswith("team_workspace-")
     # Explicit sharing retains the first creator's immutable settings.
-    assert a._labels == b._labels
+    assert {k: v for k, v in a._labels.items() if k != "hermes-mounts"} == {
+        k: v for k, v in b._labels.items() if k != "hermes-mounts"}
 
 
 def test_distinct_shared_keys_never_collide(monkeypatch):
@@ -934,6 +940,7 @@ def _mock_subprocess_run_with_reuse(monkeypatch, ps_state: str | None,
     commands actually ran.
     """
     calls = []
+    monkeypatch.setattr(docker_env.DockerEnvironment, "_remove_stale_config_containers", lambda *a: None)
 
     def _run(cmd, **kwargs):
         calls.append((list(cmd) if isinstance(cmd, list) else cmd, kwargs))
@@ -1007,7 +1014,9 @@ def test_egress_enabled_does_not_reuse_pre_egress_container(monkeypatch):
             ["--add-host", "host.docker.internal:host-gateway"],
         ),
     )
+    monkeypatch.setattr(docker_env.DockerEnvironment, "_remove_stale_config_containers", lambda *a: None)
     calls = []
+    monkeypatch.setattr(docker_env.DockerEnvironment, "_remove_stale_config_containers", lambda *a: None)
 
     def _run(cmd, **kwargs):
         calls.append((list(cmd) if isinstance(cmd, list) else cmd, kwargs))
@@ -1234,7 +1243,7 @@ def test_failed_docker_run_cleans_up_orphaned_container(monkeypatch):
     monkeypatch.setattr(docker_env.subprocess, "run", _run)
 
     with pytest.raises(subprocess.CalledProcessError):
-        _make_dummy_env()
+        _make_dummy_env(persist_across_processes=False)
 
     assert len(cleanup_calls) == 1, "docker rm should be called once for the orphaned container"
     rm_cmd = cleanup_calls[0]
@@ -1269,7 +1278,7 @@ def test_docker_run_timeout_cleans_up_orphaned_container(monkeypatch):
     monkeypatch.setattr(docker_env.subprocess, "run", _run)
 
     with pytest.raises(subprocess.TimeoutExpired):
-        _make_dummy_env()
+        _make_dummy_env(persist_across_processes=False)
 
     assert len(cleanup_calls) == 1, "docker rm should be called once for the orphaned container"
     rm_cmd = cleanup_calls[0]
@@ -1352,11 +1361,8 @@ def test_cleanup_with_persist_is_noop_for_container(monkeypatch):
         f"docker rm must NOT be called when persist_across_processes=True; "
         f"reuse would be impossible. Got: {rms}"
     )
-    # The in-process handle must still be cleared so the next __init__
-    # re-probes via labels (and reuses the still-running container).
-    assert env._container_id is None, (
-        "in-process container_id should be cleared even in no-op cleanup"
-    )
+    # A borrowed/shared handle remains usable after ordinary persistent cleanup.
+    assert env._container_id == container_id
 
 
 def test_cleanup_vm_default_honors_persist_mode(monkeypatch):

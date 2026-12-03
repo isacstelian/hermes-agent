@@ -34,6 +34,8 @@ def test_docker_recovery_marks_pending_and_finalizer_warns(monkeypatch):
     env._container_id = "old"
     env._labels = {}
     env._image = ""
+    monkeypatch.setattr(env, "_container_image", lambda cid: None)
+    monkeypatch.setattr(env, "_stage_remote_auto_inputs", lambda: None)
     monkeypatch.setattr(
         docker_env.DockerEnvironment, "_find_reusable_container",
         lambda self, *a: ("newcid", "running"))
