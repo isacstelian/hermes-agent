@@ -60,6 +60,7 @@ _DOCKER_SEARCH_PATHS = [
 _docker_executable: Optional[str] = None  # resolved once, cached
 _ENV_VAR_NAME_RE = _SHELL_ENV_NAME_RE
 _ENVIRONMENT_LABEL_KEY = "hermes-environment"
+_NETWORK_LABEL_KEY = "hermes-network"
 # Stamped at create time on per-workspace persistent containers (task key ``<base>:ws:<digest>``)
 # with the digest as its value. The orphan reaper reads it to spare a container the idle reaper
 # stopped on purpose; ``hermes-task-id`` cannot serve, it is truncated to 63 chars.
@@ -129,6 +130,21 @@ def _get_active_profile_name() -> str:
 
 def _identity_label_value(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:32]
+
+
+def _deterministic_container_name(
+    task_key: str,
+    profile_key: str,
+    egress_label: str,
+    mounts_label: str,
+) -> str:
+    """Return the shared container name for one exact immutable identity."""
+    digest = hashlib.sha256(
+        "\0".join(
+            (task_key, profile_key, egress_label, mounts_label)
+        ).encode("utf-8")
+    ).hexdigest()[:32]
+    return f"hermes-{digest}"
 
 
 def _container_identity(shared_key: str = "") -> str:
@@ -695,6 +711,7 @@ class DockerEnvironment(BaseEnvironment):
         # (docker + container_persistent: false): removed at session close/idle timeout.
         self._session_scoped = False
         self._task_id = task_id
+        self._network_disabled = not network
         self._forward_env = _normalize_forward_env_names(forward_env)
         self._env = _normalize_env_dict(env)
         self._init_unset_passthrough_names: tuple[str, ...] = ()
@@ -778,6 +795,7 @@ class DockerEnvironment(BaseEnvironment):
             "hermes-task-id": task_label,
             "hermes-profile": profile_name,
             _EGRESS_LABEL_KEY: egress_label,
+            _NETWORK_LABEL_KEY: "none" if self._network_disabled else "default",
             _TASK_KEY_LABEL_KEY: hashlib.sha256(task_id.encode()).hexdigest()[:32],
             _PROFILE_KEY_LABEL_KEY: hashlib.sha256(self._volume_profile.encode()).hexdigest()[:32],
             _MOUNTS_LABEL_KEY: hashlib.sha256(json.dumps({
@@ -975,14 +993,14 @@ class DockerEnvironment(BaseEnvironment):
             logger.debug("Skipping docker cwd mount: /workspace already mounted by user config")
         return volume_args, writable_args
 
-    def _attach_existing_container(self, task_label, profile_name, egress_label, network: bool) -> bool:
+    def _attach_existing_container(self, task_label, profile_name, egress_label, network: bool, *, migrate: bool = True) -> bool:
         """Attach to a prior process's labeled container ("ONE long-lived container shared
         across sessions"; opt out via ``docker_persist_across_processes: false``).
         Network guard is lockdown-only: a bridge container under ``docker_network: false``
         is removed and recreated, but a ``none`` container under default config is kept so
         ``--network=none`` in extra args doesn't churn containers every startup."""
         migrated = self._remove_stale_config_containers(
-            task_label, profile_name, egress_label, self._labels[_MOUNTS_LABEL_KEY])
+            task_label, profile_name, egress_label, self._labels[_MOUNTS_LABEL_KEY]) if migrate else None
         existing = migrated or self._find_reusable_container(task_label, profile_name, egress_label)
         if existing is None:
             return False
@@ -1092,18 +1110,37 @@ class DockerEnvironment(BaseEnvironment):
         """Start a fresh container and return its id. A failed ``docker run`` (exit 125, timeout
         mid-pull) can leave a "Created" orphan the exited-only reaper never catches, so it is
         removed by name before re-raising."""
-        container_name = f"hermes-{uuid.uuid4().hex[:8]}"
+        container_name = (
+            _deterministic_container_name(
+                self._labels.get(_TASK_KEY_LABEL_KEY, ""),
+                self._labels.get(_PROFILE_KEY_LABEL_KEY, ""),
+                self._labels.get(_EGRESS_LABEL_KEY, "off"),
+                self._labels.get(_ENVIRONMENT_LABEL_KEY, self._labels.get(_MOUNTS_LABEL_KEY, ""))
+                + (":none" if self._network_disabled else ":default"),
+            ) if self._persist_across_processes else f"hermes-{uuid.uuid4().hex[:8]}"
+        )
+        self._container_name = container_name
         run_cmd = self._run_command(container_name, cwd)
         logger.debug("Starting container: %s", ' '.join(run_cmd))
         try:
             result = run_capture(
                 run_cmd, timeout=120, check=True,  # image pull may take a while
                 env=self._docker_client_env(self._run_env_values))
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-            logger.warning("docker run failed for %s, cleaning up orphaned container: %s", container_name, e)
-            subprocess.run(
-                [self._docker_exe, "rm", "-f", container_name],
-                capture_output=True, timeout=10, stdin=subprocess.DEVNULL, check=False)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+            if self._persist_across_processes:
+                if self._attach_existing_container(
+                    self._labels["hermes-task-id"], self._labels["hermes-profile"],
+                    self._labels.get(_EGRESS_LABEL_KEY, "off"), not self._network_disabled, migrate=False,
+                ):
+                    return self._container_id
+                # The deterministic name may belong to a sibling creator. Never remove it.
+                raise
+            if not isinstance(exc, OSError):
+                try:
+                    subprocess.run([self._docker_exe, "rm", "-f", container_name],
+                                   capture_output=True, timeout=10, stdin=subprocess.DEVNULL, check=False)
+                except (OSError, subprocess.SubprocessError) as cleanup_error:
+                    logger.warning("Could not clean failed Docker creation: %s", cleanup_error)
             raise
         container_id = result.stdout.strip()
         logger.info("Started container %s (%s)", container_name, container_id[:12])
@@ -1266,69 +1303,69 @@ class DockerEnvironment(BaseEnvironment):
     def _is_container_gone(self, output: str) -> bool:
         return any(p in output for p in self._NO_CONTAINER_PATTERNS)
 
-    def _recreate_container(self) -> bool:
-        """Recreate a container removed out-of-band: label-based reuse first (another process
-        may have recreated it), else a fresh one from the saved image/run-args. False when
-        recovery fails so the caller surfaces the original error."""
-        active = getattr(self, "_artifact_session_state", None)
-        if active is not None and getattr(active, "expected_generation", None) is not None:
-            return False
-        logger.warning("Container %s appears to be gone — attempting recovery", (self._container_id or "")[:12])
-        self._container_id = None
+    def _recreate_container(self, expected_generation=None) -> bool:
+        lock = getattr(self, "_artifact_transfer_lock", None)
+        if lock is None:
+            lock = self._artifact_transfer_lock = threading.RLock()
+        with lock:
+            if expected_generation is not None and self._container_generation != expected_generation:
+                return True
+            return self._recreate_container_locked()
 
-        existing = self._find_reusable_container(
-            self._labels.get("hermes-task-id", ""),
-            self._labels.get("hermes-profile", ""),
-            self._labels.get(_EGRESS_LABEL_KEY, "off"))
-        if existing is not None:
-            cid, state = existing
-            if state == "running":
-                self._container_id = cid
-                logger.info("Recovery: reusing running container %s", cid[:12])
-            elif (err := self._start_container(cid)) is None:
-                self._container_id = cid
-                logger.info("Recovery: restarted container %s", cid[:12])
-            else:
-                logger.warning("Recovery: failed to start container %s: %s", cid[:12], err)
-
-        if not self._container_id:
-            if not self._image:
-                logger.error("Recovery: no saved image name, cannot recreate container")
-                return False
-            try:
-                new_name = f"hermes-{uuid.uuid4().hex[:8]}"
-                result = run_capture(
-                    self._run_command(new_name, self.cwd), timeout=120, check=True,
-                    env=self._docker_client_env(self._run_env_values))
-                self._container_id = result.stdout.strip()
-                logger.info("Recovery: created fresh container %s (%s)", new_name, self._container_id[:12])
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as e:
-                logger.error("Recovery: failed to create new container: %s", e)
-                return False
-
+    def _recreate_container_locked(self) -> bool:
+        previous = self._container_id
         try:
+            if not self._attach_existing_container(
+                self._labels.get("hermes-task-id", ""), self._labels.get("hermes-profile", ""),
+                self._labels.get(_EGRESS_LABEL_KEY, "off"), not getattr(self, "_network_disabled", False), migrate=False,
+            ):
+                if not self._image:
+                    return False
+                self._container_id = self._docker_run(self.cwd)
+            self._container_generation = getattr(self, "_container_generation", 0) + 1
             self._snapshot_ready = False
             self.init_session()
-        except Exception as e:
-            logger.error("Recovery: init_session failed in new container: %s", e)
+            self._stage_remote_auto_inputs()
+        except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+            if self._container_id is None:
+                self._container_id = previous
+            logger.error("Docker recovery failed: %s", exc)
             return False
-
-        logger.info("Recovery successful — new container %s", (self._container_id or "")[:12])
         self._mark_recreated()
         return True
 
     def execute(self, command: str, cwd: str = "", **kwargs) -> dict:
-        """Execute a command; if the container was removed out-of-band (idle reaper,
-        docker prune, OOM, daemon restart) recreate it and retry once."""
+        """Execute a command, auto-recovering from dead containers.
+
+        If the container was removed out-of-band (idle reaper, docker prune,
+        OOM kill, daemon restart), detect the error and recreate the container
+        transparently before retrying once.
+        """
+        state = getattr(self, "_artifact_session_state", None)
+        expected_generation = (
+            getattr(state, "expected_generation", None) if state is not None else None
+        )
+        if (
+            expected_generation is not None
+            and self._container_generation != expected_generation
+        ):
+            return {
+                "returncode": 125,
+                "output": "Docker container generation changed during artifact transfer",
+            }
+        generation = getattr(self, "_container_generation", 0)
         result = super().execute(command, cwd, **kwargs)
+        if expected_generation is not None:
+            return result
         if (
             result.get("returncode", 0) != 0
             and self._is_container_gone(result.get("output", ""))
             and self._persist_across_processes
-            and getattr(getattr(self, "_artifact_session_state", None), "expected_generation", None) is None
-            and self._recreate_container()):
-            result = super().execute(command, cwd, **kwargs)
+        ):
+            if self._recreate_container(expected_generation=generation):
+                result = super().execute(command, cwd, **kwargs)
         return result
+
 
     @staticmethod
     def _storage_opt_supported() -> bool:
