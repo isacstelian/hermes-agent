@@ -20,6 +20,7 @@ WIN_FILE = r"D:\Work\proj\Downloads\clip.jpg"
 def _mount(volumes, host_cwd, auto_mount=True):
     env = object.__new__(DockerEnvironment)
     env._persistent = False
+    env._remote_endpoint = False
     volume_args, _writable = DockerEnvironment._mount_args(
         env, volumes, host_cwd, auto_mount, "t")
     return env, volume_args

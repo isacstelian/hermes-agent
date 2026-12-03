@@ -44,6 +44,7 @@ def runner(clock, settings):
     from gateway.run import GatewayRunner
 
     runner = object.__new__(GatewayRunner)
+    runner._telegram_bot_origin_allowed = lambda event: True  # isolate the generic budget from Telegram lineage
     runner.pairing_store = SimpleNamespace(is_approved=lambda *_a, **_kw: False)
     runner._bot_loop_guard = BotLoopGuard(settings=lambda: settings["value"], clock=clock.now)
     return runner
@@ -96,6 +97,7 @@ async def test_ingress_gate_counts_an_authorized_bot_once_and_drops_it_when_refu
     from gateway.run import GatewayRunner
 
     runner = object.__new__(GatewayRunner)
+    runner._telegram_bot_origin_allowed = lambda event: True  # isolate the generic budget from Telegram lineage
     runner._scale_to_zero_note_real_inbound = lambda: None
     async def _passthrough_hook(event, source):  # the inbound path awaits the hook
         return event

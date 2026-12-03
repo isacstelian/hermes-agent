@@ -75,6 +75,7 @@ def test_real_builders_tag_env_type_and_record_host_cwd(tmp_path):
     assert _create_environment("local", image="", cwd=str(tmp_path), timeout=5).env_type == "local"
     docker = object.__new__(DockerEnvironment)  # _mount_args needs no docker daemon
     docker._persistent = False
+    docker._remote_endpoint = False
     DockerEnvironment._mount_args(docker, [], str(tmp_path), True, "t")
     assert docker.host_cwd == os.path.abspath(str(tmp_path))
     DockerEnvironment._mount_args(docker, [], str(tmp_path / "gone"), True, "t")
