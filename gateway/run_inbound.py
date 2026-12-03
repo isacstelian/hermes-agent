@@ -1823,10 +1823,28 @@ class GatewayInboundMixin(
         """Run inbound preprocessing under the routed profile when multiplexed."""
         from gateway.run import _async_profile_runtime_scope
         kwargs = dict(event=event, source=source, history=history, session_key=session_key)
+
+        async def prepare_and_stage():
+            prepared = await self._prepare_inbound_message_text(**kwargs)
+            if prepared is None or not event.media_urls:
+                return prepared
+            from gateway.media_fetch import stage_inbound_media
+            task_id = getattr(event, "_artifact_task_id", None) or self._agent_task_id_for_source(
+                source, session_key=session_key)
+            failures = await asyncio.to_thread(stage_inbound_media, list(event.media_urls), task_id)
+            if failures:
+                prepared = "[System note: attachment staging failed; do not claim those files were read.]\n\n" + prepared
+            return prepared
         if getattr(getattr(self, "config", None), "multiplex_profiles", False):
             async with _async_profile_runtime_scope(self._resolve_profile_home_for_source(source)):
-                return await self._prepare_inbound_message_text(**kwargs)
-        return await self._prepare_inbound_message_text(**kwargs)
+                return await prepare_and_stage()
+        return await prepare_and_stage()
+
+    def _agent_task_id_for_source(self, source, session_key=None):
+        from gateway.artifacts.delivery import task_id_for_event
+        from types import SimpleNamespace
+        key = session_key or self._session_key_for_source(source)
+        return task_id_for_event(self, SimpleNamespace(), key)
 
     async def _prepare_clarify_reply_text(self, event) -> str:
         """Raw text or successful voice transcripts. A typed reply to a voice note answers with the typed

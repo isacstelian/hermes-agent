@@ -860,6 +860,10 @@ class GatewayTurnPrepareMixin:
             turn_sidecar_notes.append(_vc_note)
 
         # Auto-analyze user images so the model gets a description plus the local path.
+        event._artifact_task_id = session_entry.session_id
+        artifact_lease = getattr(event, "_artifact_delivery_lease", None)
+        if artifact_lease is not None:
+            artifact_lease.rebind(session_entry.session_id)
         message_text = await self._prepare_profile_scoped_inbound_message_text(
             event=event, source=source, history=history, session_key=session_key,
         )

@@ -249,13 +249,15 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         """
         from urllib.parse import quote as _quote
         from gateway.runtime_footer import caption_landed, caption_with_footer
+        from gateway.artifacts.delivery import stream_media_scope, format_drop_notice, batch_failed, notify_batch_failure
         captioned = False
-        with _log_suppressed(logging.WARNING, "Post-stream media extraction failed: %s"):
+        with stream_media_scope(self, event), _log_suppressed(logging.WARNING, "Post-stream media extraction failed: %s"):
             # Capture [[as_document]] before extract_media strips it: images then go via send_document.
             force_document_attachments = "[[as_document]]" in response
             from gateway.platforms.base import BasePlatformAdapter, should_send_media_as_audio
             media_files, cleaned = adapter.extract_media(response)
-            media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files)
+            dropped = []
+            media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files, dropped=dropped)
             from gateway.platforms.docker_media_paths import hand_back_unreadable_media
             await hand_back_unreadable_media([p for p, _ in media_files])
             # Strip image URLs (parity with the non-streaming chain); no extract_local_files here.
@@ -277,6 +279,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 else self._thread_metadata_for_source(event.source, self._reply_anchor_for_event(event))
             )
             chat_id = event.source.chat_id
+            if dropped:
+                await adapter.send(chat_id=chat_id, content=format_drop_notice(dropped), metadata=_thread_meta)
             # Images go out as one batch (e.g. Signal's multi-attachment RPC) unless [[as_document]].
             def _is_photo(media_path: str, is_voice: bool) -> bool:
                 ext = Path(media_path).suffix.lower()
@@ -292,9 +296,12 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                     images = [(f"file://{_quote(p)}", "") for p in image_paths]
                     images, _ = caption_with_footer(adapter, [*images, *url_images], footer_line)
                     result = await adapter.send_multiple_images(chat_id=chat_id, images=images, metadata=_thread_meta)
+                    if batch_failed(result):
+                        await notify_batch_failure(adapter, chat_id, _thread_meta)
                     captioned = caption_landed(result, images)  # only once the send confirmed it
                 except Exception as e:
                     logger.warning("[%s] Post-stream image batch delivery failed: %s", adapter.name, e)
+                    await notify_batch_failure(adapter, chat_id, _thread_meta)
             for media_path, is_voice in non_image_media:
                 try:
                     ext = Path(media_path).suffix.lower()

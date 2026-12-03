@@ -1070,24 +1070,29 @@ def validate_media_delivery_path(path: str, session_key: str = "") -> Optional[s
     return None
 
 
+MEDIA_DROP_DENIED = "denied"
+MEDIA_DROP_MISSING = "missing"
+
+
 def _validated_delivery_path(raw_path, session_key: str, label: str,
                              dropped: Optional[list[dict]] = None) -> Optional[str]:
-    """``validate_media_delivery_path`` plus the shared "Skipping unsafe ..." warning. A path the
-    host cannot see is retried against the active remote sandbox (ssh/modal/...; #466). When
-    ``dropped`` is a list, a rejected path is appended as ``{"path", "reason"}`` so the caller can
-    report the drop instead of booking a delivery that never happened (#115908)."""
     raw = str(raw_path)
     safe_path = validate_media_delivery_path(raw, session_key=session_key)
+    detail = ""
+    exists = _existing_regular_file(raw)
+    if not safe_path and not exists:
+        from gateway.media_fetch import fetch_remote_media_with_reason, fetch_remote_media, _backend_name
+        from gateway.artifacts.delivery import current_task_id
+        if _backend_name() != "local":
+            safe_path, detail = fetch_remote_media_with_reason(raw, task_id=current_task_id() or None)
+        else:
+            safe_path = fetch_remote_media(raw)
     if not safe_path:
-        from gateway.media_fetch import fetch_remote_media
-        safe_path = fetch_remote_media(raw)
-    if not safe_path:
-        # Say WHY: a path that does not exist on the host is the common case (a model hallucinated or
-        # a sandbox path failed to translate) and is not a security rejection.
-        reason = "not found on this host" if not _existing_regular_file(raw) else "denied by the delivery policy"
-        logger.warning("Skipping %s (%s): %s", label, reason, _log_safe_path(raw))
+        reason = MEDIA_DROP_DENIED if exists else MEDIA_DROP_MISSING
         if dropped is not None:
-            dropped.append({"path": raw, "reason": reason})
+            dropped.append({"path": raw, "reason": reason,
+                            "detail": detail or ("denied by the delivery policy" if exists else "not found on this host")})
+        logger.warning("Skipping %s (%s): %s", label, reason, _log_safe_path(raw))
     return safe_path
 
 
@@ -3113,6 +3118,17 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             (safe_path, bool(is_voice)) for media_path, is_voice in media_files or []
             if (safe_path := _validated_delivery_path(media_path, session_key, "MEDIA directive path", dropped))]
 
+    def agent_task_id_for_session(self, session_key):
+        from gateway.artifacts.delivery import task_id_for_event
+        from types import SimpleNamespace
+        return task_id_for_event(self, SimpleNamespace(), session_key)
+
+    @staticmethod
+    def filter_media_delivery_paths_with_drops(media_files, session_key: str = ""):
+        dropped = []
+        safe = BasePlatformAdapter.filter_media_delivery_paths(media_files, session_key, dropped)
+        return safe, [(Path(row["path"]).name, row["reason"], row["detail"]) for row in dropped]
+
     @staticmethod
     def filter_local_delivery_paths(file_paths, session_key: str = "") -> list[str]:
         """Drop unsafe bare local file paths and normalize accepted paths."""
@@ -3193,12 +3209,22 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             path = _normalize_media_tag_path(match.group("path"))
             if path:  # never expanduser a NUL path: it raises, and _add must still see it to drop its tag
                 _add(path if "\x00" in path else os.path.expanduser(path))
-        for _, safe_path, _ in _extensionless_media_matches(scan_content):
+        unknown_matches = list(_extensionless_media_matches(scan_content))
+        for _, safe_path, _ in unknown_matches:
             _add(safe_path)
+        remote_spans = []
+        from gateway.media_fetch import _backend_name
+        if _backend_name() != "local":
+            handled = {match.start() for match, _, _ in unknown_matches}
+            for match in MEDIA_EXTENSIONLESS_TAG_RE.finditer(scan_content):
+                path = _normalize_media_tag_path(match.group("path"))
+                if match.start() not in handled and _path_lacks_deliverable_extension(path):
+                    _add(path)
+                    remote_spans.append(match.span())
         # Locate tag spans on a masked copy, delete them from the unmasked text (protected spans
         # survive).
         if media or dropped_nul:
-            spans = _deliverable_tag_spans(cleaned)
+            spans = _deliverable_tag_spans(cleaned) + remote_spans
             if spans:
                 cleaned = re.sub(r'\n{3,}', '\n\n', _delete_spans(cleaned, spans)).strip()
         return media, cleaned
@@ -4138,6 +4164,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             result = SendResult(success=False, error=str(batch_err))
         if result is not None and not result.success:
             logger.warning("[%s] %d image(s) not delivered: %s", self.name, len(images), result.error)
+        from gateway.artifacts.delivery import batch_failed, notify_batch_failure
+        if batch_failed(result):
+            await notify_batch_failure(self, event.source.chat_id, metadata)
         record_delivery(result)  # a footer the captioned photo lost goes out on its own (#74547):
         await send_footer_unless_captioned(self, event.source.chat_id, images, result, metadata, record_delivery)
 
@@ -4206,7 +4235,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                     logical_platform=event.source.platform, chat_id=event.source.chat_id, metadata=_thread_metadata)
             if content is None:
                 return _thread_metadata
-            await self.send(chat_id=event.source.chat_id, content=content, metadata=_thread_metadata)
+            result = await self.send(chat_id=event.source.chat_id, content=content, metadata=_thread_metadata)
+            if result is not None and not result.success:
+                logger.error("[%s] Failed to send error notification to user: %s", self.name, result.error)
         except Exception as notify_err:
             logger.error(
                 "[%s] Failed to send error notification to user: %s", self.name, notify_err, exc_info=True)
@@ -4255,9 +4286,11 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         pre_extract = response
         # The handler's routed profile scope is gone by now; Docker MEDIA translation and the
         # bare-path validator infer the sandbox from the ACTIVE profile (#109024).
-        with self._media_delivery_scope(event.source):
+        from gateway.artifacts.delivery import task_scope, task_id_for_event
+        with self._media_delivery_scope(event.source), task_scope(task_id_for_event(self, event, session_key)):
             media_files, response = self.extract_media(response)
-            media_files = self.filter_media_delivery_paths(media_files, session_key=session_key)
+            dropped = []
+            media_files = self.filter_media_delivery_paths(media_files, session_key=session_key, dropped=dropped)
             images, text_content = self.extract_images(response)
             # Strip any remaining internal directives from message body (fixes #1561). _strip_media_directives
             # shares MEDIA_TAG_CLEANUP_RE, so a MEDIA: tag with an unknown extension is intentionally left in
@@ -4269,6 +4302,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             if not is_ephemeral_response:
                 local_files, text_content = self.extract_local_files(text_content)
                 local_files = self.filter_local_delivery_paths(local_files, session_key=session_key)
+            if dropped:
+                from gateway.artifacts.delivery import format_drop_notice
+                text_content = (text_content + "\n\n" + format_drop_notice(dropped)).strip()
             from gateway.platforms.docker_media_paths import hand_back_unreadable_media
             await hand_back_unreadable_media([p for p, _ in media_files] + local_files)
         history = (await self._bounded_history_media_paths_for_session(session_key)
@@ -4341,10 +4377,15 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             self, event.source.chat_id, _reply_anchor_for_event(event), _thread_metadata)
         typing_task = self._start_typing_refresh(event, interrupt_event, _typing_metadata)
         generation = None
+        from gateway.artifacts.delivery import DeliveryLease
+        artifact_lease = DeliveryLease(self, event, session_key)
+        event._artifact_delivery_lease = artifact_lease
         try:
             await self._run_processing_hook("on_processing_start", event)
             event._turn_marker_handoff = self.gateway_runner is not None  # it can release the marker
             response = await self._message_handler(event)
+            from gateway.artifacts.delivery import task_id_for_event
+            artifact_lease.rebind(task_id_for_event(self, event, session_key))
             generation = getattr(interrupt_event, "_hermes_run_generation", None)
             # A muted diagnostic wake ran for the session; its reply is not presented. The
             # policy read binds the routed profile; delivery itself stays in the launch scope.
@@ -4441,6 +4482,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             if isinstance(e, (SystemExit, KeyboardInterrupt)) and not isinstance(e, _outage):  # rest contained
                 raise
         finally:
+            artifact_lease.release()
+            event._artifact_delivery_lease = None
             await self._release_turn_marker(event)
             event._turn_marker_handoff = False  # a later run of this object clears its own marker
             # Stop typing BEFORE the post-delivery callback: a stuck callback must not keep it alive.
