@@ -1104,14 +1104,12 @@ def dispatch_async_delegation_batch(
         status = "error"
         try:
             combined = runner() or {}
-            # Batch status: completed unless every child errored/was interrupted.
-            child_results = combined.get("results") or []
-            if child_results and all(
-                (r.get("status") not in ("completed", "success"))
-                for r in child_results
-            ):
-                status = "error"
-            else:
+            child_statuses = {r.get("status") for r in combined.get("results") or []}
+            if "partial" in child_statuses:
+                status = "partial"
+            elif child_statuses == {"blocked"}:
+                status = "blocked"
+            elif not child_statuses or child_statuses & {"completed", "success"}:
                 status = "completed"
         except Exception as exc:  # noqa: BLE001 — must never crash the worker
             logger.exception("Async delegation batch %s crashed", delegation_id)
