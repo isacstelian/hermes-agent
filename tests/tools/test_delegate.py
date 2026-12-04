@@ -15,7 +15,10 @@ import threading
 import time
 import types
 import unittest
+from queue import Queue
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from tools.delegate_tool import (
     DELEGATE_BLOCKED_TOOLS,
@@ -741,6 +744,74 @@ class TestDelegateObservability(unittest.TestCase):
         busy.run_conversation.assert_called_once()
         self.assertEqual(second["status"], "completed")
         self.assertEqual(second["summary"], "Found three results.")
+
+
+@pytest.mark.parametrize("has_evidence", [True, False], ids=["with-results", "without-results"])
+@pytest.mark.parametrize("background", [False, True], ids=["sync", "background"])
+def test_delegate_web_search_cap_returns_partial_or_blocked(has_evidence, background):
+    from tests.run_agent.test_tool_call_guardrail_runtime import (
+        _make_agent,
+        _mock_response,
+        _mock_tool_call,
+    )
+    from tools.process_registry import format_process_notification, process_registry
+
+    source = "https://example.com/field-notes"
+    finding = "The field survey counted three nesting pairs."
+    matches = [{"title": "Field notes", "url": source, "description": finding}] if has_evidence else []
+    child = _make_agent(
+        "web_search",
+        config={"tool_loop_guardrails": {"loop_caps": {"max_web_searches": 1}}},
+    )
+    child._disable_streaming = True
+    child.client.chat.completions.create.side_effect = [
+        _mock_response(content="", finish_reason="tool_calls", tool_calls=[
+            _mock_tool_call("web_search", '{"query": "nesting pairs"}', call_id),
+        ])
+        for call_id in ("within-cap", "over-cap")
+    ]
+
+    expected_status = "partial" if has_evidence else "blocked"
+    completions = Queue()
+    parent = _make_mock_parent()
+    parent.session_id = "parent-search-cap"
+    with (
+        patch("tools.delegate_tool._build_child_preserving_parent_tools", return_value=child),
+        patch(
+            "run_agent.handle_function_call",
+            return_value=json.dumps({"success": True, "data": {"web": matches}}),
+        ) as search,
+        patch("gateway.session_context.async_delivery_supported", return_value=True),
+        patch.object(process_registry, "completion_queue", completions),
+    ):
+        payload = json.loads(delegate_task(
+            goal="Find field notes on nesting pairs",
+            parent_agent=parent,
+            background=background,
+        ))
+        if background:
+            assert payload["status"] == "dispatched"
+            payload = completions.get(timeout=10)
+
+    search.assert_called_once()
+    entry = payload["results"][0]
+    assert entry["api_calls"] == 2
+    assert entry["status"] == expected_status
+    if background:
+        assert payload["status"] == expected_status
+        delivered = format_process_notification(payload)
+        assert f"status={expected_status}" in delivered
+        if has_evidence:
+            assert source in delivered
+    assert entry["exit_reason"] == "loop_web_search_cap"
+    if has_evidence:
+        assert finding in entry["summary"]
+        assert source in entry["summary"]
+        assert '<untrusted_tool_result source="web_search">' in entry["summary"]
+        assert "</untrusted_tool_result>" in entry["summary"]
+    else:
+        assert entry["summary"] is None
+        assert "search limit" in entry["error"].lower()
 
 
 class TestSubagentCostRollup(unittest.TestCase):
