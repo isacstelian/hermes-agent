@@ -255,20 +255,16 @@ def test_chat_gateways_drop_interrupt_sentinel(platform):
     assert _sanitize_gateway_final_response("local", sentinel) == sentinel
 
 
-def test_telegram_status_sanitizes_raw_provider_security_errors():
-    """Provider policy/security bodies should be replaced before chat delivery."""
+@pytest.mark.parametrize("event_type", ["warn", "lifecycle"])
+def test_telegram_does_not_send_provider_status_errors(event_type):
+    """Provider errors stay in the local diagnostic stream during a turn."""
     raw = (
         "❌ API failed after 3 retries — HTTP 400: request blocked because "
         "Operation contains cybersecurity risk. request_id=req_123"
     )
 
-    sanitized = _prepare_gateway_status_message(Platform.TELEGRAM, "lifecycle", raw)
-
-    assert sanitized is not None
-    assert "provider rejected" in sanitized.lower()
-    assert "cybersecurity risk" not in sanitized.lower()
-    assert "HTTP 400" not in sanitized
-    assert "req_123" not in sanitized
+    assert _prepare_gateway_status_message(Platform.TELEGRAM, event_type, raw) is None
+    assert _prepare_gateway_status_message(Platform.LOCAL, event_type, raw) == raw
 
 
 def test_telegram_final_response_sanitizes_raw_provider_errors():
@@ -343,3 +339,28 @@ def test_chat_gateways_redact_all_issue_23810_credential_shapes(platform, shape_
     # Prose around the secret is preserved — redaction is surgical.
     assert "here is the token you asked me to echo" in sanitized
     assert sanitized.endswith("done.")
+
+
+
+@pytest.mark.asyncio
+async def test_storage_startup_diagnostic_does_not_resolve_telegram_transport(monkeypatch, caplog):
+    import sqlite3
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import gateway.run as gateway_run
+
+    transport = Mock()
+    monkeypatch.setattr(gateway_run, "resolve_delivery_transport", transport)
+    runner = SimpleNamespace(
+        _session_db_init_error=sqlite3.OperationalError("database is locked"),
+        config=SimpleNamespace(platforms={
+            Platform.TELEGRAM: SimpleNamespace(home_channel=SimpleNamespace(chat_id="-1001")),
+        }),
+        adapters={},
+    )
+
+    await gateway_run.GatewayRunner._send_session_db_warning_notifications(runner)
+
+    transport.assert_not_called()
+    assert "database is locked" in caplog.text
