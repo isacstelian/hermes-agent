@@ -26,6 +26,19 @@ from gateway.config import (
 )
 
 
+def test_new_gateway_profile_defaults_to_quiet_lifecycle():
+    assert PlatformConfig().gateway_restart_notification is False
+    config = GatewayConfig.from_dict({"platforms": {"telegram": {"enabled": True}}})
+    assert config.platforms[Platform.TELEGRAM].gateway_restart_notification is False
+
+
+def test_explicit_technical_channel_can_opt_in_to_lifecycle_notifications():
+    config = GatewayConfig.from_dict({
+        "platforms": {"slack": {"enabled": True, "gateway_restart_notification": True}},
+    })
+    assert config.platforms[Platform.SLACK].gateway_restart_notification is True
+
+
 @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
 def test_gateway_file_layers_preserve_unicode_and_fallback(tmp_path, monkeypatch, encoding):
     import json
