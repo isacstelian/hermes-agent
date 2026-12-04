@@ -842,6 +842,8 @@ def _prepare_gateway_status_message(platform: Any, event_type: str, message: str
         ):
             return None
     if _looks_like_gateway_provider_error(text):
+        if _gateway_platform_value(platform) == "telegram":
+            return None
         return _gateway_provider_error_reply(text)
     return text
 
