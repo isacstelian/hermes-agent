@@ -104,7 +104,7 @@ class GatewayRestartNoticeMixin:
             return None, False
         platform = Platform(platform_str)
         platform_cfg = self.config.platforms.get(platform)
-        if platform_cfg is not None and not platform_cfg.gateway_restart_notification:
+        if platform_cfg is None or not platform_cfg.gateway_restart_notification:
             logger.info("Restart notification suppressed: %s has gateway_restart_notification=false", platform_str)
             return None, False
         # Relay-aware transport over the REQUESTER'S profile adapter map; ``self.adapters`` is the
