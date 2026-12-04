@@ -309,6 +309,49 @@ for thread in workers:
         assert result["status"] == "success", result
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Uses POSIX execution backends")
+@pytest.mark.parametrize("remote", [False, True], ids=["local", "remote"])
+@pytest.mark.parametrize("times_out", [False, True], ids=["complete", "timeout"])
+def test_web_extract_tool_count_on_timeout(tmp_path, monkeypatch, remote, times_out):
+    from tools.environments.local import LocalEnvironment
+
+    def web_extract(name, args, task_id=None):
+        assert name == "web_extract"
+        return json.dumps({"results": [{"url": url} for url in args["urls"]]})
+
+    monkeypatch.setattr("model_tools.handle_function_call", web_extract)
+    monkeypatch.setattr("tools.code_execution_tool._load_config", lambda: {"timeout": 3})
+    code = """
+import time
+from hermes_tools import web_extract
+
+result = web_extract(urls=['page-a', 'page-b', 'page-c', 'page-d'])
+print('Pages returned:', len(result['results']), flush=True)
+"""
+    if times_out:
+        code += "time.sleep(30)\n"
+
+    if remote:
+        env = LocalEnvironment(cwd=str(tmp_path), env={"TMPDIR": str(tmp_path)})
+        monkeypatch.setattr("tools.code_execution_tool._get_or_create_env", lambda _: (env, "docker"))
+        raw_result = _execute_remote(code, "test-timeout-count", ["web_extract"])
+    else:
+        raw_result = execute_code(code, "test-timeout-count", ["web_extract"])
+
+    result = json.loads(raw_result)
+    assert result["tool_calls_made"] == 1, result
+    assert "Pages returned: 4" in result["output"]
+    if times_out:
+        assert result["status"] == "timeout", result
+        assert "timed out after 3s" in result["error"]
+        assert "tool_calls_made" in result["hint"]
+        assert "in-flight" in result["hint"]
+        assert "printed output" in result["hint"]
+    else:
+        assert result["status"] == "success", result
+        assert "hint" not in result
+
+
 class TestExecuteCode(unittest.TestCase):
     """Integration tests using the mock dispatcher."""
 

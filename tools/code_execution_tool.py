@@ -76,6 +76,15 @@ DEFAULT_MAX_TOOL_CALLS = 50
 MAX_STDOUT_BYTES = 50_000    # 50 KB
 MAX_STDERR_BYTES = 10_000    # 10 KB
 
+_TIMEOUT_RECOVERY_HINT = (
+    "tool_calls_made counts sandbox tool handlers that returned or raised by the time "
+    "this response was built. It excludes in-flight calls, individual URLs inside a batch, "
+    "and retries inside a tool handler. Repeated helper calls in the script count separately. "
+    "Use the printed output to identify usable results. For extraction, retry missing URLs "
+    "in smaller batches and print each batch as it finishes. Before repeating a call with "
+    "side effects, check whether it completed."
+)
+
 
 def _assemble_stdout_result(
     head: bytes,
@@ -1259,6 +1268,7 @@ def _execute_remote(
     if status == "timeout":
         timeout_msg = f"Script timed out after {timeout}s and was killed."
         result["error"] = timeout_msg
+        result["hint"] = _TIMEOUT_RECOVERY_HINT
         # Include timeout message in output so the LLM always surfaces it
         # to the user (see local path comment — same reasoning, #10807).
         if stdout_text:
@@ -1708,6 +1718,7 @@ def execute_code(
         if status == "timeout":
             timeout_msg = f"Script timed out after {timeout}s and was killed."
             result["error"] = timeout_msg
+            result["hint"] = _TIMEOUT_RECOVERY_HINT
             # Include timeout message in output so the LLM always surfaces it
             # to the user.  When output is empty, models often treat the result
             # as "nothing happened" and produce an empty response, which the
