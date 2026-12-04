@@ -368,23 +368,28 @@ async def test_shutdown_home_channel_broadcast_carries_interim_marker():
 
 
 @pytest.mark.asyncio
-async def test_shutdown_notifications_are_fully_muted_when_flag_disabled():
+@pytest.mark.parametrize("chat_type", ["group", "dm"])
+async def test_new_telegram_profile_does_not_send_lifecycle_notices(tmp_path, monkeypatch, chat_type):
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
     runner, adapter = make_restart_runner()
-    source = make_restart_source(chat_id="active-42", chat_type="group", thread_id="topic-7")
+    source = make_restart_source(chat_id="active-42", chat_type=chat_type)
     session_key = build_session_key(source)
 
-    runner.config.platforms[Platform.TELEGRAM].gateway_restart_notification = False
-    runner.config.platforms[Platform.TELEGRAM].home_channel = HomeChannel(
-        platform=Platform.TELEGRAM,
-        chat_id="home-42",
-        name="Ops Home",
+    runner.config.platforms[Platform.TELEGRAM] = PlatformConfig(
+        enabled=True,
+        home_channel=HomeChannel(platform=Platform.TELEGRAM, chat_id="home-42", name="Home"),
     )
     runner._running_agents[session_key] = object()
     runner.session_store._entries[session_key] = MagicMock(origin=source)
     adapter.send = AsyncMock()
+    marker = tmp_path / ".restart_notify.json"
+    marker.write_text(json.dumps({"platform": "telegram", "chat_id": source.chat_id}))
 
     await runner._notify_active_sessions_of_shutdown()
+    assert await runner._send_home_channel_startup_notifications() == set()
+    assert await runner._send_restart_notification() is None
 
+    assert not marker.exists()
     adapter.send.assert_not_awaited()
 
 
