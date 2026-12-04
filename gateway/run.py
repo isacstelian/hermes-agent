@@ -878,6 +878,8 @@ def _prepare_gateway_status_message(platform: Any, event_type: str, message: str
         ):
             return None
     if _looks_like_gateway_provider_error(text):
+        if _gateway_platform_value(platform) == "telegram":
+            return None
         return _gateway_provider_error_reply(text)
     return text
 
@@ -25705,11 +25707,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 f"Run `hermes doctor` for diagnostics."
             )
 
-        logger.warning(
-            "Broadcasting state.db failure warning to home channels: %s", error
-        )
+        logger.warning("Gateway state.db startup failure: %s", error)
 
         for platform, platform_cfg in self.config.platforms.items():
+            if platform == Platform.TELEGRAM:
+                continue
             home = platform_cfg.home_channel
             if not home or not home.chat_id:
                 continue
