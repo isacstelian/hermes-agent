@@ -678,6 +678,65 @@ def _subagent_stop_tool_call_history(tool_trace: Any) -> List[Dict[str, Any]]:
     return history
 
 
+_WEB_SEARCH_CAP = "loop_web_search_cap"
+
+
+def _hit_web_search_cap(result: Dict[str, Any]) -> bool:
+    guardrail = result.get("guardrail")
+    return (
+        result.get("turn_exit_reason") == "guardrail_halt"
+        and isinstance(guardrail, dict)
+        and guardrail.get("code") == _WEB_SEARCH_CAP
+    )
+
+
+def _partial_web_search_summary(messages: list) -> Optional[str]:
+    """Recover source excerpts from the child's existing search results."""
+    from agent.tool_dispatch_helpers import _maybe_wrap_untrusted
+
+    excerpts = {}
+    decoder = json.JSONDecoder()
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") != "tool":
+            continue
+        if (message.get("tool_name") or message.get("name")) != "web_search":
+            continue
+        content = _stringify_tool_content(message.get("content")).lstrip()
+        if content.startswith('<untrusted_tool_result source="web_search">'):
+            # Skip the wrapper heading to read the structured search results.
+            _, _, content = content.partition("\n\n")
+        try:
+            # Successful results can be followed by a tool-loop warning.
+            payload, _ = decoder.raw_decode(content.lstrip())
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(payload, dict) or payload.get("success") is not True:
+            continue
+        data = payload.get("data")
+        matches = data.get("web") if isinstance(data, dict) else None
+        if not isinstance(matches, list):
+            continue
+        for match in matches:
+            if not isinstance(match, dict):
+                continue
+            url = match.get("url")
+            if not isinstance(url, str) or not url.startswith(("https://", "http://")):
+                continue
+            excerpt = " — ".join(
+                " ".join(value.split())
+                for value in (match.get("title"), match.get("description"))
+                if isinstance(value, str) and value.strip()
+            )
+            if excerpt:
+                excerpts.setdefault(url, f"- {excerpt} ({url})")
+
+    if excerpts:
+        return "Search limit reached. Partial findings from search result excerpts:\n" + (
+            _maybe_wrap_untrusted("web_search", "\n".join(excerpts.values()))
+        )
+    return None
+
+
 def _looks_like_error_output(content: Any) -> bool:
     """Conservative stderr/error detector for tool-result previews.
 
@@ -2771,6 +2830,8 @@ def _run_single_child(
             else None
         )
 
+        search_capped = _hit_web_search_cap(result)
+
         # T1-24: structured-output contract validation + ONE bounded retry.
         # Runs only when a schema was attached at dispatch; schema-less
         # delegations take none of these branches and their result entry
@@ -2781,7 +2842,7 @@ def _run_single_child(
         _schema_valid: Optional[bool] = None
         _schema_errors: List[str] = []
         _schema_retries = 0
-        if isinstance(_output_schema, dict) and storage_failure is None:
+        if isinstance(_output_schema, dict) and storage_failure is None and not search_capped:
             from tools.delegation_output_schema import (
                 build_retry_message,
                 validate_output,
@@ -2831,6 +2892,9 @@ def _run_single_child(
                     if _retry_result.get("turn_exit_reason") == "session_persistence_failed":
                         storage_failure = _retry_result
                         _schema_errors = []
+                    elif _hit_web_search_cap(_retry_result):
+                        search_capped = True
+                        _schema_errors = []
                     else:
                         _schema_valid, _schema_errors = validate_output(
                             _retry_text, _output_schema
@@ -2877,6 +2941,9 @@ def _run_single_child(
         elif storage_failure is not None:
             status = "failed"
             summary = None
+        elif search_capped:
+            summary = _partial_web_search_summary(result.get("messages") or [])
+            status = "partial" if summary else "blocked"
         elif summary and not _empty_sentinel:
             # A summary means the subagent produced usable output.
             # exit_reason ("completed" vs "max_iterations") already
@@ -2928,6 +2995,8 @@ def _run_single_child(
             exit_reason = "interrupted"
         elif storage_failure is not None:
             exit_reason = "session_persistence_failed"
+        elif search_capped:
+            exit_reason = _WEB_SEARCH_CAP
         elif completed:
             exit_reason = "completed"
         else:
@@ -2991,7 +3060,12 @@ def _run_single_child(
             _cost_status if isinstance(_cost_status, str) and _cost_status
             else "unknown"
         )
-        if status == "failed":
+        if status == "blocked":
+            entry["error"] = (
+                "The child reached its web search limit without usable findings. "
+                "Use evidence already available to the parent or narrow the research question."
+            )
+        elif status == "failed":
             failed_result = storage_failure if storage_failure is not None else result
             if failed_result.get("failure_reason") == "session_persistence_failed:locked":
                 entry["error"] = (
@@ -3021,7 +3095,7 @@ def _run_single_child(
         _missed_steer = result.get("pending_steer")
         if isinstance(_missed_steer, str) and _missed_steer.strip():
             entry["missed_steer"] = _missed_steer
-            if storage_failure is None:
+            if storage_failure is None and status != "blocked":
                 _miss_note = (
                     "[steer did not land — the subagent finished before it could "
                     f"be delivered: {_missed_steer}]"
