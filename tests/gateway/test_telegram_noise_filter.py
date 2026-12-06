@@ -255,16 +255,153 @@ def test_chat_gateways_drop_interrupt_sentinel(platform):
     assert _sanitize_gateway_final_response("local", sentinel) == sentinel
 
 
-@pytest.mark.parametrize("event_type", ["warn", "lifecycle"])
-def test_telegram_does_not_send_provider_status_errors(event_type):
-    """Provider errors stay in the local diagnostic stream during a turn."""
-    raw = (
-        "❌ API failed after 3 retries — HTTP 400: request blocked because "
-        "Operation contains cybersecurity risk. request_id=req_123"
-    )
+# Provider-failure statuses whose wording does not open with the generic
+# envelope ("API failed", "HTTP 503", ...). Text copied from the emitting
+# lines; a sample provider summary stands in where the line interpolates one.
+PROVIDER_FAILURE_STATUSES_OUTSIDE_ENVELOPE = [
+    # agent/conversation_loop.py, non-retryable client error (terminal).
+    "❌ Provider safety filter blocked this request: HTTP 400: This request has "
+    "been flagged for possible cybersecurity risk.",
+    "❌ TLS certificate verification failed: [SSL: CERTIFICATE_VERIFY_FAILED] "
+    "certificate verify failed: self-signed certificate in certificate chain",
+    # Same, buffered while a fallback is pending.
+    "⚠️ Provider safety filter blocked this request — trying fallback...",
+    "⚠️ TLS certificate verification failed — trying fallback...",
+    # Retries exhausted on billing (terminal).
+    "❌ Provider reported usage/credit exhaustion (unverified — may be a "
+    "content-filter rejection) — HTTP 400: You're out of extra usage.",
+    "❌ Billing or credits exhausted — HTTP 402: You have no credits remaining. "
+    "Please add credits to continue.",
+    # Rate limit / billing / transport / auth failures handed to a fallback.
+    "⚠️ Upstream DeepSeek rate-limited — switching to fallback model...",
+    "⚠️ Provider reported usage/credit exhaustion (unverified — may be a "
+    "content-filter rejection) — switching to fallback provider...",
+    "⚠️ Billing or credits exhausted — switching to fallback provider...",
+    "⚠️ Provider unreachable — switching to fallback provider...",
+    "⚠️ Rate limited — switching to fallback provider...",
+    "🔐 Authentication failed and could not be refreshed — switching to "
+    "fallback provider...",
+    "⏳ Nous Portal rate limit active — resets in 4m 12s.",
+    "⏱️ Provider overloaded. Waiting 45.0s (attempt 1/3) (Z.AI Coding "
+    "overload adaptive long backoff)...",
+    # agent/chat_completion_helpers.py, provider stalls and stream retries.
+    "⚠️ No response from provider for 180s (non-streaming, model: probe-model). "
+    "Aborting call.",
+    "⚠️ No response from provider for 180s (model: probe-model, context: "
+    "~12,345 tokens). Reconnecting...",
+    "⚠️ No first byte from provider in 60s (codex stream, model: probe-model). "
+    "Reconnecting.",
+    "⚠️ Codex stream sent no events for 90s after first byte (model: "
+    "probe-model). Reconnecting.",
+    "⚠️ No events from Bedrock for 120s (model: probe-model). Aborting...",
+    "❌ Provider returned malformed streaming data after 3 attempts. The "
+    "provider may be experiencing issues — try again in a moment.",
+    "❌ Provider returned an empty response stream after 3 attempts. The "
+    "provider may be experiencing issues — try again in a moment.",
+    "❌ Connection to provider failed after 3 attempts. The provider may be "
+    "experiencing issues — try again in a moment.",
+    # Provider rejections that start payload compression or a fallback.
+    "⚠️  Request payload too large (413) — compression attempt 1/3...",
+    "Content filter terminated stream; switching to fallback...",
+]
 
+TELEGRAM_DROPPED_PROVIDER_STATUSES = [
+    "❌ API failed after 3 retries — HTTP 400: request blocked because "
+    "Operation contains cybersecurity risk. request_id=req_123",
+    *PROVIDER_FAILURE_STATUSES_OUTSIDE_ENVELOPE,
+]
+
+# Statuses that are not provider failures stay a separate decision.
+TELEGRAM_KEPT_NON_PROVIDER_STATUSES = [
+    "❌ Model returned no content after all retries. No fallback providers configured.",
+    "⚠️ The model declined to respond to this request (safety refusal).",
+    "⚠️ Model declined to respond (safety refusal) — trying fallback...",
+    "⚠️ Model fallback: probe-model via custom unavailable (rate limit); "
+    "using backup-model via openrouter.",
+    "↻ Switched to fallback: backup-model (openrouter)",
+    "⚠️ Empty/malformed response — switching to fallback...",
+]
+
+
+@pytest.mark.parametrize("event_type", ["warn", "lifecycle"])
+@pytest.mark.parametrize("raw", TELEGRAM_DROPPED_PROVIDER_STATUSES, ids=lambda m: m[:40])
+def test_telegram_does_not_send_provider_status_errors(event_type, raw):
+    """Provider errors stay in the local diagnostic stream during a turn."""
     assert _prepare_gateway_status_message(Platform.TELEGRAM, event_type, raw) is None
     assert _prepare_gateway_status_message(Platform.LOCAL, event_type, raw) == raw
+
+
+@pytest.mark.parametrize("platform", [p for p in CHAT_PLATFORMS if p != "telegram"])
+@pytest.mark.parametrize("raw", PROVIDER_FAILURE_STATUSES_OUTSIDE_ENVELOPE, ids=lambda m: m[:40])
+def test_other_chat_gateways_keep_provider_failure_statuses(platform, raw):
+    assert _prepare_gateway_status_message(platform, "lifecycle", raw) == raw
+
+
+@pytest.mark.parametrize("message", TELEGRAM_KEPT_NON_PROVIDER_STATUSES, ids=lambda m: m[:40])
+def test_telegram_keeps_statuses_that_are_not_provider_failures(message):
+    assert _prepare_gateway_status_message(Platform.TELEGRAM, "lifecycle", message) == message
+
+
+def test_telegram_drops_the_real_safety_filter_status_and_keeps_the_answer():
+    """Drive the agent's real non-retryable path with an HTTP 400 policy block."""
+    from unittest.mock import MagicMock, patch
+
+    import httpx
+    import openai
+
+    from run_agent import AIAgent
+
+    body = {"error": {
+        "message": "This request has been flagged for possible cybersecurity risk.",
+        "type": "invalid_request_error",
+        "code": "content_policy",
+    }}
+    response = httpx.Response(
+        400, json=body, request=httpx.Request("POST", "http://127.0.0.1:9/v1/chat/completions"),
+    )
+    with (
+        patch("run_agent.get_tool_definitions", return_value=[]),
+        patch("run_agent.check_toolset_requirements", return_value={}),
+        patch("run_agent.OpenAI"),
+    ):
+        agent = AIAgent(
+            api_key="test-key-1234567890",
+            base_url="http://127.0.0.1:9/v1",
+            provider="custom",
+            model="probe-model",
+            quiet_mode=True,
+            skip_context_files=True,
+            skip_memory=True,
+        )
+    agent.client = MagicMock()
+    agent.client.chat.completions.create.side_effect = openai.BadRequestError(
+        message=f"Error code: 400 - {body}", response=response, body=body,
+    )
+    agent._cached_system_prompt = "You are helpful."
+    agent._use_prompt_caching = False
+    agent.compression_enabled = False
+    agent.save_trajectories = False
+    statuses = []
+    agent.status_callback = lambda event_type, message: statuses.append((event_type, message))
+
+    with (
+        patch.object(agent, "_persist_session"),
+        patch.object(agent, "_save_trajectory"),
+        patch.object(agent, "_cleanup_task_resources"),
+    ):
+        result = agent.run_conversation("hello")
+
+    assert any(
+        message.startswith("❌ Provider safety filter blocked this request:")
+        for _, message in statuses
+    ), statuses
+    assert [
+        _prepare_gateway_status_message(Platform.TELEGRAM, event_type, message)
+        for event_type, message in statuses
+    ] == [None] * len(statuses)
+    final = result.get("final_response") or ""
+    assert "safety filter blocked this request" in final
+    assert _sanitize_gateway_final_response(Platform.TELEGRAM, final)
 
 
 def test_telegram_final_response_sanitizes_raw_provider_errors():
