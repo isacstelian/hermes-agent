@@ -105,7 +105,7 @@ class GatewayRestartNoticeMixin:
         platform = Platform(platform_str)
         platform_cfg = self.config.platforms.get(platform)
         if platform_cfg is None or not platform_cfg.gateway_restart_notification:
-            logger.info("Restart notification suppressed: %s has gateway_restart_notification=false", platform_str)
+            logger.info("Restart notification suppressed: gateway_restart_notification is not enabled for %s", platform_str)
             return None, False
         # Relay-aware transport over the REQUESTER'S profile adapter map; ``self.adapters`` is the
         # default profile's, so a secondary's "restarted" notice would leave through the wrong bot.

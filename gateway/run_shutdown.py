@@ -911,7 +911,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         return marked
 
     def _restart_notification_allowed(self, platform: Platform) -> bool:
-        """False when the platform config sets ``gateway_restart_notification=false``."""
+        """True only when the platform config enables ``gateway_restart_notification``.
+        A missing key or a missing platform config means it is not enabled."""
         platform_cfg = self.config.platforms.get(platform)
         return platform_cfg is not None and bool(platform_cfg.gateway_restart_notification)
 
@@ -923,7 +924,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         if allowed:
             return True
         logger.info(
-            "Shutdown notification suppressed for %s: %s has gateway_restart_notification=false", what, platform.value,
+            "Shutdown notification suppressed for %s: gateway_restart_notification is not enabled for %s",
+            what, platform.value,
         )
         return False
 
