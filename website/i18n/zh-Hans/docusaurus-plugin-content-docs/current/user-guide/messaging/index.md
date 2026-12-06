@@ -485,7 +485,7 @@ launchd plist 是静态的——如果你在配置网关后安装了新工具（
 
 ### 重启通知
 
-当网关重启（或在有进行中会话时关闭）时，它可以向每个平台的主频道发送一条"agent 已恢复"/"agent 被中断"的一次性消息。这由 `config.yaml` 中每个平台的 `gateway_restart_notification` 标志控制，默认为 `true`：
+当网关重启（或在有进行中会话时关闭）时，它可以向每个平台的主频道发送一条"agent 已恢复"/"agent 被中断"的一次性消息。这由 `config.yaml` 中每个平台的 `gateway_restart_notification` 标志控制，默认为 `false`（关闭）。它是为运维频道（例如你自己的管理聊天）准备的可选启用项：
 
 使用包含 `platform` 和 `chat_id` 的 `home_channel` 对象配置通知目标：
 
@@ -496,15 +496,15 @@ gateway:
       home_channel:
         platform: telegram
         chat_id: "123456789"
-      gateway_restart_notification: false   # 为此平台关闭
+      gateway_restart_notification: true   # 启用：此主频道是运维频道
     discord:
       home_channel:
         platform: discord
         chat_id: "987654321"
-      # gateway_restart_notification 未设置 → 默认为 true
+      # gateway_restart_notification 未设置 → 默认为 false（不发送通知）
 ```
 
-在嘈杂或低优先级的平台上禁用，同时在主要聊天上保持启用。无论有多少会话正在进行，每次重启只发送一次通知。
+仅在主频道是运维聊天的平台上启用；终端用户会看到主频道的平台保持关闭。无论有多少会话正在进行，每次重启只发送一次通知。
 
 ### 正在输入指示器
 
@@ -531,7 +531,7 @@ gateway:
 Scheduled auto-resume for N restart-interrupted session(s)
 ```
 
-无需配置。如果你不想要提示消息，在该平台上设置 `gateway_restart_notification: false`。
+自动恢复无需配置。提示消息属于生命周期通知，只在设置了 `gateway_restart_notification: true` 的平台上发送；默认为 `false`（关闭）。
 
 ### 进度气泡清理（可选启用）
 
