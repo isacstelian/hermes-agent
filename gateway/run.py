@@ -25722,13 +25722,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         return delivered
 
     async def _send_session_db_warning_notifications(self) -> None:
-        """Broadcast a state.db failure warning to all home channels (#88235).
+        """Send a state.db failure warning to non-Telegram home channels (#88235).
 
         When SessionDB init fails at gateway startup, messages may flow but
         nothing is persisted — /resume, /history, and session_search all
         silently break.  This sends a one-time warning to each connected
         platform's home channel so the user knows to investigate before
-        losing data.  Best-effort: failures are logged, not raised.
+        losing data.  Telegram is skipped: there the failure stays in the
+        gateway log.  Best-effort: failures are logged, not raised.
         """
         error = getattr(self, "_session_db_init_error", None)
         if not error:

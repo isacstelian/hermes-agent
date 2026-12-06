@@ -478,7 +478,6 @@ def test_chat_gateways_redact_all_issue_23810_credential_shapes(platform, shape_
     assert sanitized.endswith("done.")
 
 
-
 @pytest.mark.asyncio
 async def test_storage_startup_diagnostic_does_not_resolve_telegram_transport(monkeypatch, caplog):
     import sqlite3
