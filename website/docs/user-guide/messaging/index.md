@@ -944,7 +944,7 @@ Once upstream is healthy, `/platform resume <name>` clears the breaker and re-ar
 
 ### Restart notifications
 
-When the gateway restarts (or is shut down with in-flight sessions), it can send a one-shot "the agent is back" / "the agent was interrupted" message to each platform's home channel. This is controlled per-platform by the `gateway_restart_notification` flag in `config.yaml`, which defaults to `true`:
+When the gateway restarts (or is shut down with in-flight sessions), it can send a one-shot "the agent is back" / "the agent was interrupted" message to each platform's home channel. This is controlled per-platform by the `gateway_restart_notification` flag in `config.yaml`, which defaults to `false` (off). It is an opt-in for an operator channel, such as your own admin chat:
 
 The "shutting down" and "online" home-channel notices come as a pair: once a home chat was told the gateway is going down, the next start says it is back online, whatever stopped it (a `/restart`, `hermes gateway restart`, or the service manager, such as `systemctl restart`). A `--replace` takeover sends neither, because the replacing gateway keeps serving. When the gateway is stopped over and over in a short time (a restart loop), it sends at most `gateway.restart_loop_guard.max_restarts` shutdown notices (default 3, chained while the gaps between them stay under `max_gap_seconds`) and then goes quiet until it stays up. The same settings drive the restart-loop breaker for session auto-resume.
 
@@ -957,15 +957,15 @@ gateway:
       home_channel:
         platform: telegram
         chat_id: "123456789"
-      gateway_restart_notification: false   # opt out for this platform
+      gateway_restart_notification: true   # opt in: this home channel is an operator channel
     discord:
       home_channel:
         platform: discord
         chat_id: "987654321"
-      # gateway_restart_notification omitted → defaults to true
+      # gateway_restart_notification omitted → defaults to false (no notice)
 ```
 
-Disable it on noisy or low-priority platforms while leaving it on for your primary chat. The notification is sent once per restart, regardless of how many sessions were in flight.
+Turn it on only where the home channel is an operator chat, and leave it off where end users read the home channel. The notification is sent once per restart, regardless of how many sessions were in flight.
 
 A notice that cannot go out yet is kept, not dropped. This covers the home-channel notice and the "restarted successfully" reply to the chat that sent `/restart`. A platform can still be reconnecting, or Telegram can be waiting for its first successful poll. The gateway sends the notice once that platform reconnects or its send path is ready. A `/restart` reply still undelivered 30 minutes later is discarded.
 
@@ -996,7 +996,7 @@ This behaviour is on by default and is logged at gateway start:
 Scheduled auto-resume for N restart-interrupted session(s)
 ```
 
-No configuration is required. If you don't want the heads-up, set `gateway_restart_notification: false` on the platform.
+Auto-resume needs no configuration. The heads-up is a lifecycle notice, so it is sent only on a platform with `gateway_restart_notification: true`; the default is `false` (off).
 
 ### Mobile-friendly progress defaults
 
