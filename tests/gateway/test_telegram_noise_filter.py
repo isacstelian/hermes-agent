@@ -305,10 +305,23 @@ PROVIDER_FAILURE_STATUSES_OUTSIDE_ENVELOPE = [
     "Content filter terminated stream; switching to fallback...",
 ]
 
+# Provider bodies that exceed the final-answer envelope heuristic
+# (more than 4 newlines or more than 400 characters).
+LONG_PROVIDER_FAILURE_STATUSES = [
+    "❌ API failed after 2 retries — HTTP 500: Upstream request failed:\n"
+    "  provider: probe-provider\n"
+    "  model: probe-model\n"
+    "  request_id: req_probe_123\n"
+    "  detail: upstream worker crashed\n"
+    "  hint: retry later",
+    "❌ Non-retryable error (HTTP 502): " + ("Bad gateway from upstream worker. " * 14).strip(),
+]
+
 TELEGRAM_DROPPED_PROVIDER_STATUSES = [
     "❌ API failed after 3 retries — HTTP 400: request blocked because "
     "Operation contains cybersecurity risk. request_id=req_123",
     *PROVIDER_FAILURE_STATUSES_OUTSIDE_ENVELOPE,
+    *LONG_PROVIDER_FAILURE_STATUSES,
 ]
 
 # Statuses that are not provider failures stay a separate decision.
@@ -333,6 +346,12 @@ def test_telegram_does_not_send_provider_status_errors(event_type, raw):
 @pytest.mark.parametrize("platform", [p for p in CHAT_PLATFORMS if p != "telegram"])
 @pytest.mark.parametrize("raw", PROVIDER_FAILURE_STATUSES_OUTSIDE_ENVELOPE, ids=lambda m: m[:40])
 def test_other_chat_gateways_keep_provider_failure_statuses(platform, raw):
+    assert _prepare_gateway_status_message(platform, "lifecycle", raw) == raw
+
+
+@pytest.mark.parametrize("platform", [p for p in CHAT_PLATFORMS if p != "telegram"])
+@pytest.mark.parametrize("raw", LONG_PROVIDER_FAILURE_STATUSES, ids=lambda m: m[:40])
+def test_other_chat_gateways_keep_long_provider_statuses_unchanged(platform, raw):
     assert _prepare_gateway_status_message(platform, "lifecycle", raw) == raw
 
 

@@ -887,7 +887,13 @@ def _prepare_gateway_status_message(platform: Any, event_type: str, message: str
         ):
             return None
     is_telegram = _gateway_platform_value(platform) == "telegram"
-    if is_telegram and _TELEGRAM_PROVIDER_FAILURE_STATUS_RE.match(text):
+    # Status events never carry assistant prose, so on Telegram a provider
+    # error envelope is dropped at any length, including multi-line bodies
+    # that _looks_like_gateway_provider_error leaves alone.
+    if is_telegram and (
+        _TELEGRAM_PROVIDER_FAILURE_STATUS_RE.match(text)
+        or _GATEWAY_PROVIDER_ERROR_SHAPE_RE.search(text)
+    ):
         return None
     if _looks_like_gateway_provider_error(text):
         if is_telegram:
