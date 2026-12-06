@@ -1,5 +1,6 @@
 """Regression tests for #88235 — state.db corruption must surface a warning
-to the user's messaging platform, not stay silently in the logs.
+to the user's messaging platform, not stay silently in the logs. Telegram is
+the exception: there the failure stays in the gateway log.
 
 When SessionDB init fails at gateway startup (corruption, NFS/SMB locks,
 disk errors), the gateway sets _session_db = None and logs a warning — but
@@ -9,8 +10,8 @@ empty.
 
 The fix adds:
 1. _session_db_init_error attribute on GatewayRunner, set when init fails
-2. _send_session_db_warning_notifications() — broadcasts a recovery-guidance
-   message to all home channels after the gateway connects
+2. _send_session_db_warning_notifications() — sends a recovery-guidance
+   message to every home channel except Telegram's after the gateway connects
 3. Improved "corrupt" cause wording in _format_turn_completion_explanation
    with the full recovery path (hermes doctor, sqlite3 .recover, backups)
 """
