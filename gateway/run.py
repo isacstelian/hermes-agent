@@ -154,6 +154,49 @@ _TELEGRAM_NOISY_STATUS_RE = re.compile(
 )
 
 
+# Provider-failure statuses the agent emits during a turn whose wording does
+# not open with the generic envelope ``_looks_like_gateway_provider_error``
+# recognises ("API failed", "HTTP 503", "Non-retryable error", ...). Telegram
+# drops them in ``_prepare_gateway_status_message``; the turn's final answer
+# still goes through ``_sanitize_gateway_final_response``. Each entry is the
+# literal text after the leading status glyph, copied from its emitting line
+# in agent/conversation_loop.py or agent/chat_completion_helpers.py. Kept
+# apart from ``_GATEWAY_PROVIDER_ERROR_SHAPE_RE`` on purpose: that pattern
+# also rewrites final answers on every chat platform.
+_TELEGRAM_PROVIDER_FAILURE_STATUS_PREFIXES = (
+    # Non-retryable client errors: terminal line and "trying fallback" line.
+    "Provider safety filter blocked this request",
+    "TLS certificate verification failed",
+    # Billing: terminal line and "switching to fallback provider" line.
+    "Billing or credits exhausted —",
+    "Provider reported usage/credit exhaustion",
+    # Rate limit, transport and auth failures handed to a fallback provider.
+    "Rate limited — switching to fallback provider",
+    "Provider unreachable — switching to fallback provider",
+    "Authentication failed and could not be refreshed",
+    "Nous Portal rate limit active",
+    "Provider overloaded. Waiting",
+    # Provider stalls and exhausted stream retries.
+    "No response from provider for",
+    "No first byte from provider in",
+    "Codex stream sent no events for",
+    "No events from Bedrock for",
+    "Provider returned malformed streaming data",
+    "Provider returned an empty response stream",
+    "Connection to provider failed after",
+    # Provider rejections that start payload compression or a fallback.
+    "Request payload too large (413)",
+    "Content filter terminated stream",
+)
+_TELEGRAM_PROVIDER_FAILURE_STATUS_RE = re.compile(
+    r"^\W*(?:"
+    + "|".join(re.escape(prefix) for prefix in _TELEGRAM_PROVIDER_FAILURE_STATUS_PREFIXES)
+    # "⚠️ Upstream <provider> rate-limited — switching to fallback model..."
+    + r"|Upstream\s+\S.*?\s+rate-limited\s+—\s+switching\s+to\s+fallback"
+    + r")"
+)
+
+
 _HYGIENE_COOLDOWN_LADDER_MULTIPLIERS = (1, 3, 9)
 # Absolute ceiling on an escalated hygiene cooldown, mirroring
 # _RECONNECT_BACKOFF_CAP above: with an operator-raised base the multiplier
@@ -857,6 +900,8 @@ def _prepare_gateway_status_message(platform: Any, event_type: str, message: str
 
     Local/CLI sessions keep the raw diagnostic stream. Messaging gateway
     surfaces should not receive transient auxiliary/compression chatter.
+    Telegram also drops provider-failure statuses; the turn's final answer
+    still reports the outcome.
     """
     text = str(message or "").strip()
     if not text:
@@ -877,8 +922,11 @@ def _prepare_gateway_status_message(platform: Any, event_type: str, message: str
             and _COMPRESSION_PROGRESS_STATUS_RE.search(text)
         ):
             return None
+    is_telegram = _gateway_platform_value(platform) == "telegram"
+    if is_telegram and _TELEGRAM_PROVIDER_FAILURE_STATUS_RE.match(text):
+        return None
     if _looks_like_gateway_provider_error(text):
-        if _gateway_platform_value(platform) == "telegram":
+        if is_telegram:
             return None
         return _gateway_provider_error_reply(text)
     return text
