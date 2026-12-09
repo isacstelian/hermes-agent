@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND, PARTIAL_FAILED_TURN_NOTICE
+from gateway.provider_failure_reply import TELEGRAM_PROVIDER_FAILURE_REPLY_RO
 from persistence_assembly import close_stores_under, store_location
 from persistence.conversation.messages import ConversationRequest, TranscriptRead, TranscriptView
 from tests.fixtures.storage_read import conversation, transcript_rows
@@ -210,7 +211,8 @@ def test_moderation_exception_on_long_session_stays_out_of_the_models_replay(tmp
         assert reply != _context_overflow_reply()
         assert all("refused ask" not in str(m.get("content")) for m in conversation(db, entry.session_id)), (
             "the refused message is replayed to the model on the next turn")
-        assert "safety filter" in reply and "/retry" not in reply
+        # Telegram: the one Romanian reply (gateway/provider_failure_reply.py), not the provider's English copy.
+        assert reply == TELEGRAM_PROVIDER_FAILURE_REPLY_RO
         shown = [(m["content"], m["display_kind"])
                  for m in transcript_rows(db, entry.session_id, TranscriptRead(view=TranscriptView.ALL))
                  if m["role"] == "user"]
