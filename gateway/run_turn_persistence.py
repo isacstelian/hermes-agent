@@ -24,6 +24,7 @@ from storage_user_copy import error_type_name
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter, _mark_notify_metadata
 from gateway.platforms.event import MessageEvent
+from gateway.provider_failure_reply import telegram_provider_failure_reply
 from gateway.session import (
     SessionSource, _session_key_namespace, build_channel_continuity_note,
     build_session_context,
@@ -945,9 +946,13 @@ class GatewayTurnPersistenceMixin:
         turn_agent = getattr(self._session_state(session_key).turn, "agent", None)
         provider = getattr(turn_agent, "provider", None)
         label = provider_label_for(provider) if provider else "The provider"
-        return record_unexecuted_failure(
-            "⚠️ " + content_policy_copy(label=label, summary=ApiErrorSummaryMixin._summarize_api_error(e)),
-            "content_policy_blocked")
+        reply = "⚠️ " + content_policy_copy(label=label, summary=ApiErrorSummaryMixin._summarize_api_error(e))
+        shown = telegram_provider_failure_reply(
+            source.platform, {"failed": True, "failure_reason": "content_policy_blocked"}, reply,
+            chat_id=source.chat_id)
+        if shown is reply:
+            return record_unexecuted_failure(reply, "content_policy_blocked")
+        return record_unexecuted_failure(shown, "content_policy_blocked", error=reply)
 
     def _hmwa_discard_stale_result(self, source, _quick_key, run_generation):
         """A newer run generation superseded this turn: drop its deferred post-delivery callback."""
