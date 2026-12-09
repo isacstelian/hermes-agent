@@ -19858,6 +19858,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     agent_result, response, history_len=len(history),
                 )
                 response = _sanitize_gateway_final_response(source.platform, response)
+                from gateway.provider_failure_reply import telegram_provider_failure_reply
+                response = telegram_provider_failure_reply(
+                    source.platform, agent_result, response, chat_id=source.chat_id,
+                    raw=agent_result.get("final_response") or agent_result.get("error"),
+                )
 
             # Ordering contract: the agent thread already updated the contextvar
             # in conversation_compression.py; propagate to SessionEntry + _save().
