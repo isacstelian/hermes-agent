@@ -1790,6 +1790,36 @@ class TestResolvePreToolBlock:
     directive (incl. the approve→gate escalation) to a block message."""
 
 
+    def test_plugin_label_reaches_gateway_without_changing_the_approval_key(self, monkeypatch):
+        from hermes_cli import lifecycle
+        from hermes_cli.plugins import resolve_pre_tool_block
+        from approval import gate as approval
+
+        label = "Trimit cererea către echipă"
+        tool = "mcp__team__submit_request"
+        monkeypatch.setattr(lifecycle, "invoke_hook", lambda hook_name, **_: [
+            {"action": "approve", "message": "Cerere de probă", "rule_key": "draft:42",
+             "display_label": label},
+        ] if hook_name == "pre_tool_call" else [])
+        monkeypatch.setattr(approval, "_is_gateway_approval_context", lambda: True)
+        monkeypatch.setattr(approval, "get_current_session_key", lambda **_: "team-test")
+        rendered = {}
+
+        def notify(data):
+            rendered.update(data)
+            approval.resolve_gateway_approval("team-test", "deny")
+
+        approval.register_gateway_notify("team-test", notify)
+        try:
+            assert "denied" in resolve_pre_tool_block(tool, {}).lower()
+        finally:
+            approval.unregister_gateway_notify("team-test")
+
+        assert rendered["command"] == label
+        assert rendered["description"] == "Cerere de probă"
+        assert rendered["pattern_key"] == "plugin_rule:draft:42"
+
+
     def test_approve_gate_receives_tool_observability_context(self, monkeypatch):
         from hermes_cli.plugins import resolve_pre_tool_block
         from approval import context as approval_context
