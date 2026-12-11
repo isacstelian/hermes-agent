@@ -396,7 +396,7 @@ def _is_oauth_token(key: str) -> bool:
     """Check if the key is an Anthropic OAuth/setup token.
 
     Positively identifies Anthropic OAuth tokens by their key format:
-    - ``sk-ant-`` prefix (but NOT ``sk-ant-api``) → setup tokens, managed keys
+    - ``sk-ant-`` prefix (but NOT ``sk-ant-api`` / ``sk-ant-usr``) → setup tokens, managed keys
     - ``eyJ`` prefix → JWTs from the Anthropic OAuth flow
     - ``cc-`` prefix → Claude Code OAuth access tokens (from CLAUDE_CODE_OAUTH_TOKEN)
 
@@ -405,8 +405,11 @@ def _is_oauth_token(key: str) -> bool:
     """
     if not key:
         return False
-    # Regular Anthropic Console API keys — x-api-key auth, never OAuth
-    if key.startswith("sk-ant-api"):
+    # Regular Anthropic Console API keys — x-api-key auth, never OAuth.
+    # The Console also issues keys with the ``sk-ant-usr`` prefix. Sent down
+    # the OAuth path they carry the ``claude-code-20250219`` beta, and the API
+    # refuses them on API credit with HTTP 400 "credit balance is too low".
+    if key.startswith(("sk-ant-api", "sk-ant-usr")):
         return False
     # Anthropic-issued tokens (setup-tokens sk-ant-oat-*, managed keys)
     if key.startswith("sk-ant-"):
