@@ -41,6 +41,9 @@ class TestIsOAuthToken:
     def test_api_key(self):
         assert _is_oauth_token("sk-ant-api03-abcdef1234567890") is False
 
+    def test_console_user_key_is_api_key(self):
+        # Console keys with the sk-ant-usr prefix are API keys, not OAuth.
+        assert _is_oauth_token("sk-ant-usr01-abcdef1234567890") is False
 
 
 
@@ -61,6 +64,18 @@ class TestBuildAnthropicClient:
             assert "oauth-2025-04-20" not in betas  # OAuth-only beta NOT present
             assert "claude-code-20250219" not in betas  # OAuth-only beta NOT present
 
+    def test_console_user_key_uses_api_key(self):
+        # sk-ant-usr Console keys go out as x-api-key with no OAuth-only betas;
+        # with the claude-code beta the API refuses them on API credit.
+        with patch("agent.anthropic_adapter._anthropic_sdk") as mock_sdk:
+            build_anthropic_client("sk-ant-usr01-something")
+            kwargs = mock_sdk.Anthropic.call_args[1]
+            assert kwargs["api_key"] == "sk-ant-usr01-something"
+            assert "auth_token" not in kwargs
+            betas = kwargs["default_headers"]["anthropic-beta"]
+            assert "oauth-2025-04-20" not in betas
+            assert "claude-code-20250219" not in betas
+            assert "user-agent" not in kwargs["default_headers"]
 
 
 
