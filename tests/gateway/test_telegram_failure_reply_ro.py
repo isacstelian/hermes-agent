@@ -218,3 +218,175 @@ def test_the_error_markers_are_the_ones_the_loop_emits():
 def test_the_constant_is_the_owners_text():
     from gateway.provider_failure_reply import TELEGRAM_PROVIDER_FAILURE_REPLY_RO
     assert TELEGRAM_PROVIDER_FAILURE_REPLY_RO == RO
+
+
+# The queued chain: a second message waits while the first turn fails, and ``_run_agent`` sends the first
+# turn's reply itself (``_deliver_queued_first_response``) before it runs the waiting one. The agent class is
+# stubbed at its import point; the runner, the drain and the send are the real ones.
+QUEUED_CASES = ("billing", "invalid-response", "content-policy")
+QUEUED_SESSION_KEY = "agent:main:telegram:dm:4242"
+
+
+class _FailsThenAnswersAgent:
+    first_result: dict = {}
+    calls: list = []
+
+    def __init__(self, **_kwargs):
+        self.tools = []
+
+    def run_conversation(self, message, conversation_history=None, task_id=None, **_kwargs):
+        type(self).calls.append(message)
+        if len(type(self).calls) == 1:
+            return dict(type(self).first_result)
+        return {"final_response": "done-2", "messages": [], "api_calls": 1}
+
+
+def _queued_runner(adapter):
+    runner = object.__new__(gateway_run.GatewayRunner)
+    runner.adapters = {adapter.platform: adapter}
+    runner._voice_mode = {}
+    runner._prefill_messages = []
+    runner._ephemeral_system_prompt = ""
+    runner._reasoning_config = None
+    runner._provider_routing = {}
+    runner._fallback_model = None
+    runner._session_db = None
+    runner._running_agents = {}
+    runner.hooks = SimpleNamespace(loaded_hooks=False)
+    runner.config = SimpleNamespace(thread_sessions_per_user=False, group_sessions_per_user=False,
+                                    stt_enabled=False)
+    runner._model = "openai/gpt-4.1-mini"
+    runner._base_url = None
+    return runner
+
+
+class _StreamReportsFinalSent:
+    """A stream consumer whose finalize succeeded with no payload on record: the gateway then trusts it."""
+    final_response_sent = True
+
+    def __init__(self, **_kwargs):
+        pass
+
+    def on_delta(self, _text):
+        pass
+
+    def finish(self):
+        pass
+
+    async def run(self):
+        return None
+
+
+async def _queued_chain(monkeypatch, tmp_path, platform, first_result, *, streaming=False):
+    import sys
+    import types
+
+    fake_run_agent = types.ModuleType("run_agent")
+    fake_run_agent.AIAgent = _FailsThenAnswersAgent
+    monkeypatch.setitem(sys.modules, "run_agent", fake_run_agent)
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "fake"})
+    _FailsThenAnswersAgent.calls = []
+    _FailsThenAnswersAgent.first_result = first_result
+
+    adapter = CaptureAdapter(platform)
+    runner = _queued_runner(adapter)
+    if streaming:
+        from gateway.config import StreamingConfig
+        runner.config.streaming = StreamingConfig(enabled=True)
+        monkeypatch.setattr("gateway.stream_consumer.GatewayStreamConsumer", _StreamReportsFinalSent)
+    source = SessionSource(platform=platform, chat_id="4242", chat_type="dm")
+    adapter._pending_messages[QUEUED_SESSION_KEY] = MessageEvent(
+        text="alo?", source=source, message_id="queued-1")
+    result = await runner._run_agent(
+        message="salut", context_prompt="", history=[], source=source,
+        session_id="sess-q", session_key=QUEUED_SESSION_KEY)
+    assert _FailsThenAnswersAgent.calls == ["salut", "alo?"]
+    assert result["final_response"] == "done-2"
+    return adapter.sent
+
+
+@pytest.mark.parametrize("case", QUEUED_CASES)
+@pytest.mark.asyncio
+async def test_telegram_queued_chain_sends_the_romanian_reply_for_the_failed_turn(
+        case, monkeypatch, tmp_path, caplog):
+    build, raw = REPLACED[case]
+    with caplog.at_level(logging.WARNING, logger="gateway.provider_failure_reply"):
+        sent = await _queued_chain(monkeypatch, tmp_path, Platform.TELEGRAM, build())
+    assert sent == [RO]
+    logged = [r for r in caplog.records if r.name == "gateway.provider_failure_reply"]
+    assert len(logged) == 1 and raw in logged[0].getMessage()
+
+
+@pytest.mark.asyncio
+async def test_telegram_queued_chain_sends_the_romanian_reply_even_when_the_stream_reports_final_sent(
+        monkeypatch, tmp_path):
+    # The Romanian text is the gateway's own, so no stream can have carried it.
+    sent = await _queued_chain(monkeypatch, tmp_path, Platform.TELEGRAM, _billing(), streaming=True)
+    assert sent == [RO]
+
+
+@pytest.mark.asyncio
+async def test_slack_queued_chain_keeps_the_agent_text(monkeypatch, tmp_path):
+    result = _billing()
+    sent = await _queued_chain(monkeypatch, tmp_path, Platform.SLACK, result)
+    assert len(sent) == 1 and BILLING_RAW in sent[0] and "Te rog să-mi scrii" not in sent[0]
+
+
+@pytest.mark.asyncio
+async def test_telegram_queued_chain_keeps_a_failure_that_is_not_the_three_cases(monkeypatch, tmp_path):
+    sent = await _queued_chain(monkeypatch, tmp_path, Platform.TELEGRAM, _kept_rate_limit())
+    assert sent == ["API call failed after 3 retries: HTTP 429: slow down"]
+
+
+# /background: the task's result goes to the chat under the existing "Background task complete" header.
+async def _background(monkeypatch, platform, result):
+    from unittest.mock import patch
+
+    adapter = CaptureAdapter(platform)
+    runner = object.__new__(gateway_run.GatewayRunner)
+    runner.adapters = {platform: adapter}
+    runner._voice_mode = {}
+    runner._session_db = None
+    runner._reasoning_config = None
+    runner._provider_routing = {}
+    runner._fallback_model = None
+    runner._running_agents = {}
+    runner._background_tasks = set()
+    source = SessionSource(platform=platform, user_id="42", chat_id="42", user_name="t")
+    agent = MagicMock()
+    agent.run_conversation.return_value = result
+    with patch("gateway.run._resolve_runtime_agent_kwargs", return_value={"api_key": "fake"}), \
+            patch("gateway.run._load_gateway_config", return_value={}), \
+            patch("run_agent.AIAgent", return_value=agent):
+        await runner._run_background_task("raport", source, "bg_1")
+    return adapter.sent
+
+
+BACKGROUND_HEADER = '✅ Background task complete\nPrompt: "raport"\n\n'
+
+
+@pytest.mark.parametrize("case", QUEUED_CASES)
+@pytest.mark.asyncio
+async def test_telegram_background_task_sends_the_romanian_reply(case, monkeypatch, caplog):
+    build, raw = REPLACED[case]
+    with caplog.at_level(logging.WARNING, logger="gateway.provider_failure_reply"):
+        sent = await _background(monkeypatch, Platform.TELEGRAM, build())
+    assert sent == [BACKGROUND_HEADER + RO]
+    logged = [r for r in caplog.records if r.name == "gateway.provider_failure_reply"]
+    assert len(logged) == 1 and raw in logged[0].getMessage()
+
+
+@pytest.mark.asyncio
+async def test_telegram_background_task_replaces_an_error_only_failure(monkeypatch):
+    # No final_response: the task shows "Error: <error>", which for a safety-filter block is the raw text.
+    result = {**_content_policy(), "final_response": ""}
+    assert await _background(monkeypatch, Platform.TELEGRAM, result) == [BACKGROUND_HEADER + RO]
+
+
+@pytest.mark.asyncio
+async def test_background_task_keeps_the_agent_text_elsewhere(monkeypatch):
+    sent = await _background(monkeypatch, Platform.SLACK, _billing())
+    assert len(sent) == 1 and BILLING_RAW in sent[0] and "Te rog să-mi scrii" not in sent[0]
+    ok = await _background(monkeypatch, Platform.TELEGRAM, {"final_response": "Gata.", "messages": []})
+    assert ok == [BACKGROUND_HEADER + "Gata."]

@@ -22200,6 +22200,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             response = result.get("final_response", "") if result else ""
             if not response and result and result.get("error"):
                 response = f"Error: {result['error']}"
+            if result:
+                from gateway.provider_failure_reply import telegram_provider_failure_reply
+                response = telegram_provider_failure_reply(
+                    source.platform, result, response, chat_id=source.chat_id,
+                    raw=result.get("final_response") or result.get("error"),
+                )
 
             # Extract media files from the response
             if response:
@@ -29027,11 +29033,20 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     _delivery_result = response if isinstance(response, dict) else (result or {})
                     _previewed = bool(_delivery_result.get("response_previewed"))
                     first_response = _delivery_result.get("final_response", "")
-                    _already_streamed = _stream_confirmed_final_delivery(
+                    # Same Telegram provider-failure reply as the completed-turn
+                    # path in _handle_message_with_agent. The replacement was
+                    # never streamed, so it is always sent.
+                    from gateway.provider_failure_reply import telegram_provider_failure_reply
+                    _shown_response = telegram_provider_failure_reply(
+                        source.platform, _delivery_result, first_response, chat_id=source.chat_id,
+                        raw=first_response or _delivery_result.get("error"),
+                    )
+                    _already_streamed = _shown_response == first_response and _stream_confirmed_final_delivery(
                         _sc,
                         first_response,
                         previewed=_previewed,
                     )
+                    first_response = _shown_response
                     # Apply the same predicate as the normal completed-turn path.
                     # This direct queued-send branch predates intentional-silence
                     # filtering, so without this check it leaks the literal marker.
