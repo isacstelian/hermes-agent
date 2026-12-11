@@ -6572,6 +6572,7 @@ class _PreToolCallDirective:
     message: Optional[str] = None
     rule_key: Optional[str] = None
     modified_args: Optional[Dict[str, Any]] = None
+    display_label: Optional[str] = None
 
 
 def set_thread_tool_whitelist(
@@ -6618,6 +6619,8 @@ def _get_pre_tool_call_directive_details(
       :func:`tools.approval.request_tool_approval`).
     - ``rule_key`` is optional and only honored for ``approve`` directives. It
       lets plugins choose the allowlist grain for `[a]lways` approvals.
+    - ``display_label`` optionally replaces the technical target shown in
+      an approval prompt. The approval key still identifies the original rule.
 
     The first valid directive wins. Invalid or irrelevant hook return values
     are silently ignored so existing observer-only hooks are unaffected.
@@ -6675,9 +6678,11 @@ def _get_pre_tool_call_directive_details(
         rule_key = rule_key.strip() if isinstance(rule_key, str) else None
         if not rule_key:
             rule_key = None
+        display_label = result.get("display_label") if action == "approve" else None
+        display_label = display_label.strip() if isinstance(display_label, str) else ""
         return _PreToolCallDirective(
             action=action, message=message, rule_key=rule_key,
-            modified_args=modified_args,
+            modified_args=modified_args, display_label=display_label or None,
         )
 
     return _PreToolCallDirective(modified_args=modified_args)
@@ -6805,10 +6810,13 @@ def _resolve_block_from_details(
             except Exception:
                 pass
             try:
+                approval_options = {"rule_key": details.rule_key or tool_name}
+                if details.display_label is not None:
+                    approval_options["display_label"] = details.display_label
                 result = request_tool_approval(
                     tool_name,
                     details.message or "",
-                    rule_key=details.rule_key or tool_name,
+                    **approval_options,
                 )
             finally:
                 if approval_tokens is not None:

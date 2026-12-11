@@ -4083,6 +4083,7 @@ def request_tool_approval(
     *,
     rule_key: str = "",
     approval_callback=None,
+    display_label: Optional[str] = None,
 ) -> dict:
     """Escalate an arbitrary tool call to the human-approval gate.
 
@@ -4110,6 +4111,8 @@ def request_tool_approval(
             on the same tool).
         approval_callback: Optional CLI callback for interactive prompts
             (same contract as ``check_dangerous_command``).
+        display_label: Optional user-facing label supplied by the plugin.
+            It does not participate in the approval key.
 
     Returns:
         ``{"approved": True, "message": None}`` when allowed, or
@@ -4138,7 +4141,7 @@ def request_tool_approval(
     pattern_key = f"plugin_rule:{key_suffix}"
     # A synthetic "command" string for the display/allowlist layer. It never
     # executes; it only labels the gate. Namespaced identically.
-    display_target = f"<{tool_name}> (plugin approval rule)"
+    display_target = display_label or f"<{tool_name}> (plugin approval rule)"
 
     return _run_approval_gate(
         pattern_key=pattern_key,
