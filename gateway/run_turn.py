@@ -1576,6 +1576,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         await self._record_room_silence_decision(
             session_key, _delivery_result, _silent,
             display_kind=turn_ctx.persist_user_display_kind, reply_expected=turn_ctx.reply_expected)
+        # The completion path's reply for a Telegram provider failure, for the turn answered here.
+        first_response = telegram_provider_failure_reply(
+            turn_ctx.source.platform, _delivery_result, first_response, chat_id=turn_ctx.source.chat_id)
         # Failed turns deliver their text but never their attachments (completed-turn parity).
         _deliver_media = not _delivery_result.get("failed")
         if first_response:

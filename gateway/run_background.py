@@ -10,6 +10,7 @@ from gateway.artifacts.delivery import task_scope, format_drop_notice, batch_fai
 from gateway.media_fetch import acquire_media_delivery_lease, stage_inbound_media
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter
+from gateway.provider_failure_reply import telegram_provider_failure_reply
 from gateway.session import SessionSource
 
 logger = logging.getLogger("gateway.run")
@@ -130,6 +131,8 @@ class GatewayBackgroundMixin:
             response = result.get("final_response", "") if result else ""
             if not response and result and result.get("error"):
                 response = t("gateway.shared.error_prefix", error=result["error"])
+            # The chat turn's reply for a Telegram provider failure (gateway/run_turn.py), here too.
+            response = telegram_provider_failure_reply(source.platform, result or {}, response, chat_id=source.chat_id)
             # Fresh conversation, so history_offset=0: every message in the run belongs to this turn.
             if response:
                 response = repair_explicit_computer_use_media_paths(response, result.get("messages", []))
