@@ -339,6 +339,22 @@ async def test_telegram_queued_chain_keeps_a_failure_that_is_not_the_three_cases
     assert sent == ["API call failed after 3 retries: HTTP 429: slow down"]
 
 
+@pytest.mark.asyncio
+async def test_telegram_queued_chain_delivers_lease_failure_after_interrupted_stream(
+        monkeypatch, tmp_path):
+    result = {
+        "final_response": "", "messages": [], "api_calls": 1, "failed": True,
+        "failure_reason": "session_persistence_failed:turn_lease",
+        "error": "Session turn lease could not be refreshed; stopping to protect the transcript.",
+    }
+    sent = await _queued_chain(monkeypatch, tmp_path, Platform.TELEGRAM, result, streaming=True)
+    assert sent == [
+        "⚠️ Session storage was temporarily unavailable, so this turn was stopped to protect "
+        "your conversation history. Your message should already be saved — please send it "
+        "again in a moment."
+    ]
+
+
 # /background: the task's result goes to the chat under the existing "Background task complete" header.
 async def _background(monkeypatch, platform, result):
     from unittest.mock import patch

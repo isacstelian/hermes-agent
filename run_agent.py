@@ -8618,7 +8618,8 @@ class AIAgent:
                         )
                         _interrupt_turn(refresh_error_message)
 
-                    while not durable_turn_lease_stop.wait(_lease_refresh_interval):
+                    refresh_delay_s = _lease_refresh_interval
+                    while not durable_turn_lease_stop.wait(refresh_delay_s):
                         refresh_session_id = getattr(self, "session_id", None) or session_id
                         started = time.time()
                         patience_s = _lease_expires_at - expiry_margin_s - started
@@ -8640,7 +8641,11 @@ class AIAgent:
                                 isinstance(exc, sqlite3.OperationalError)
                                 and classify_persistence_error(exc) == "locked"
                             ):
-                                next_tick = time.time() + _lease_refresh_interval
+                                # SQLite already waited for the lock. Retry on a
+                                # short cadence so the next normal tick cannot
+                                # skip the rest of the renewal window.
+                                refresh_delay_s = min(_lease_refresh_interval, 1.0)
+                                next_tick = time.time() + refresh_delay_s
                                 if next_tick + expiry_margin_s >= _lease_expires_at:
                                     _interrupt_expiring_lease(refresh_session_id)
                                     return
@@ -8660,6 +8665,7 @@ class AIAgent:
                         if refreshed:
                             # The store stamps expiry before its write-lock wait.
                             _lease_expires_at = started + _lease_ttl
+                            refresh_delay_s = _lease_refresh_interval
                             continue
 
                         # A late holder-fenced miss after the join timeout must
@@ -8753,6 +8759,20 @@ class AIAgent:
             terminal = result if isinstance(result, dict) else {}
             if terminal.get("interrupted") is True:
                 relay_outcome = "cancelled"
+                lease_interrupt = durable_turn_lease_interrupt_message
+                if lease_interrupt and terminal.get("interrupt_message") in (None, lease_interrupt):
+                    # Deliver this as a storage failure, including when a real
+                    # follow-up is queued. The model loop has already stopped.
+                    terminal.pop("interrupt_message", None)
+                    terminal.update(
+                        final_response="",
+                        failed=True,
+                        interrupted=False,
+                        error=lease_interrupt,
+                        failure_reason="session_persistence_failed:turn_lease",
+                        turn_exit_reason="session_persistence_failed",
+                    )
+                    relay_outcome = "failed"
             elif terminal.get("failed") is True:
                 relay_outcome = "failed"
             else:

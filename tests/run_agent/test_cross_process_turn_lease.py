@@ -8,6 +8,8 @@ import time
 from contextlib import closing
 from types import SimpleNamespace
 
+import pytest
+
 from agent import relay_runtime
 from hermes_state import SessionDB
 from run_agent import AIAgent
@@ -350,7 +352,9 @@ def test_run_conversation_interrupts_when_lease_refresh_lost(monkeypatch):
     )
 
     assert observed["started"] is True
-    assert result.get("interrupted") is True
+    assert result["failed"] is True
+    assert result["interrupted"] is False
+    assert result["failure_reason"] == "session_persistence_failed:turn_lease"
     assert interrupt_calls
     assert interrupt_calls[0][1] is True
     assert "lease lost" in str(interrupt_calls[0][0]).lower()
@@ -396,7 +400,9 @@ def test_run_conversation_interrupts_when_lease_refresh_errors(monkeypatch):
         conversation_history=[{"role": "user", "content": "seed"}],
     )
 
-    assert result.get("interrupted") is True
+    assert result["failed"] is True
+    assert result["interrupted"] is False
+    assert result["failure_reason"] == "session_persistence_failed:turn_lease"
     assert interrupt_calls
     assert interrupt_calls[0][1] is True
     assert "could not be refreshed" in str(interrupt_calls[0][0]).lower()
@@ -405,7 +411,12 @@ def test_run_conversation_interrupts_when_lease_refresh_errors(monkeypatch):
 def test_run_conversation_retries_lease_refresh_after_sqlite_lock(monkeypatch):
     db = _DB()
     agent = _agent_with_db(db)
-    agent._session_turn_lease_refresh_interval = 0.01
+    agent._session_turn_lease_refresh_interval = 1.5
+    wall_time = 100.0
+    monkeypatch.setattr(
+        "run_agent.time", SimpleNamespace(time=lambda: wall_time, monotonic=time.monotonic)
+    )
+    db.session_turn_lease_expires_at = lambda *_args: 103.60
     refresh_done_or_interrupted = threading.Event()
     refresh_attempts = []
     interrupts = []
@@ -415,8 +426,11 @@ def test_run_conversation_retries_lease_refresh_after_sqlite_lock(monkeypatch):
         refresh_done_or_interrupted.set()
 
     def refresh_once_locked(session_id, holder, **kwargs):
+        nonlocal wall_time
         refresh_attempts.append(holder)
         if len(refresh_attempts) == 1:
+            wall_time += 0.40
+            # Leave enough time for a quick retry, but not another normal tick.
             raise sqlite3.OperationalError("database is locked")
         refresh_done_or_interrupted.set()
         return True
@@ -436,8 +450,9 @@ def test_run_conversation_retries_lease_refresh_after_sqlite_lock(monkeypatch):
     assert result["completed"] is True
 
 
+@pytest.mark.parametrize("interrupt_source", ["none", "lease", "user"])
 def test_run_conversation_interrupts_when_sqlite_lock_outlasts_lease(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, interrupt_source
 ):
     path = tmp_path / "state.db"
     with closing(SessionDB(path)) as db, closing(sqlite3.connect(path)) as blocker:
@@ -490,19 +505,41 @@ def test_run_conversation_interrupts_when_sqlite_lock_outlasts_lease(
                 assert interrupted.wait(timeout=5.0), "refresh waited past lease expiry"
             finally:
                 blocker.rollback()
-            return {"messages": history, "completed": False, "interrupted": True}
+            outcome = {
+                "final_response": "Operation interrupted.",
+                "messages": history,
+                "completed": False,
+                "interrupted": True,
+            }
+            if interrupt_source == "lease":
+                outcome["interrupt_message"] = interrupts[0][1]
+            elif interrupt_source == "user":
+                outcome["interrupt_message"] = "User follow-up"
+            return outcome
 
         monkeypatch.setattr("agent.conversation_loop.run_conversation", fake_run)
         result = AIAgent.run_conversation(agent, "new message")
 
         assert write_started is not None
-        assert result["interrupted"] is True
         [(interrupted_at, message, hard_cancel)] = interrupts
         assert interrupted_at < committed_expiry
         assert message == (
             "Session turn lease could not be refreshed; stopping to protect the transcript."
         )
         assert hard_cancel is True
+        if interrupt_source == "user":
+            assert result["interrupted"] is True
+            assert result["interrupt_message"] == "User follow-up"
+            assert result["final_response"] == "Operation interrupted."
+            assert not result.get("failed")
+        else:
+            assert result["failed"] is True
+            assert result["interrupted"] is False
+            assert result["completed"] is False
+            assert result["failure_reason"] == "session_persistence_failed:turn_lease"
+            assert result["error"] == message
+            assert result["final_response"] == ""
+            assert "interrupt_message" not in result
 
 
 def test_late_sqlite_lock_from_stopped_refresher_does_not_interrupt_next_turn(
