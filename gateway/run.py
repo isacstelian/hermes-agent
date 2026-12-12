@@ -1517,11 +1517,12 @@ def _multiplex_profile_homes(config: object) -> list[tuple[str, Path]]:
 
 
 def _cron_tick_profile_homes(config: object) -> list[tuple[str, Path]]:
-    """Profile homes the in-process ticker visits: the served set PLUS the process-active
-    profile: ``profiles_to_serve`` lists default + every live named profile, but a ``--profile
-    <name>`` gateway's own profile may sit outside ``profiles/`` (custom HERMES_HOME). One host
-    process ticks all of them regardless of ``gateway.multiplex_profiles``. Adapter startup
-    already skips ``active``."""
+    """An explicit standalone gateway owns only its launch store. The host gateway ticks the
+    served set plus its launch profile, including when its adapter multiplexing is off."""
+    standalone_home = getattr(config, "_standalone_cron_home", None)
+    if standalone_home is not None:
+        return [standalone_home]
+
     from hermes_cli.profiles import get_active_profile_name, get_profile_dir
 
     homes = _multiplex_profile_homes(config)
