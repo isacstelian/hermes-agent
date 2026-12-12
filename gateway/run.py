@@ -29041,10 +29041,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         source.platform, _delivery_result, first_response, chat_id=source.chat_id,
                         raw=first_response or _delivery_result.get("error"),
                     )
-                    _already_streamed = _shown_response == first_response and _stream_confirmed_final_delivery(
-                        _sc,
-                        first_response,
-                        previewed=_previewed,
+                    # The lease failure reply is synthesized after the stream ends.
+                    _already_streamed = (
+                        _delivery_result.get("failure_reason") != "session_persistence_failed:turn_lease"
+                        and _shown_response == first_response
+                        and _stream_confirmed_final_delivery(_sc, first_response, previewed=_previewed)
                     )
                     first_response = _shown_response
                     # Apply the same predicate as the normal completed-turn path.
