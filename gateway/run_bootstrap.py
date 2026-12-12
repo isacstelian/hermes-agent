@@ -462,10 +462,8 @@ def _start_gateway_start_cron_and_housekeeping(runner):
     from cron.scheduler_provider import (
         InProcessCronScheduler, resolve_cron_scheduler, scheduler_for_profile_mode)
     cron_stop = threading.Event()
-    # ONE gateway process per host multiplexes every profile, so its cron ticker owns EVERY
-    # profile's store — `gateway.multiplex_profiles` gates adapters, not cron. Gating the tick set
-    # on that flag left every non-launch profile's jobs in a store no ticker visited: they
-    # silently never fired.
+    # Resolve ownership before the ticker's startup recovery, which runs before its per-tick
+    # liveness gate. Adapter multiplexing alone does not determine cron ownership.
     try:
         cron_profile_homes = _cron_tick_profile_homes(runner.config)
     except Exception as exc:
@@ -479,8 +477,8 @@ def _start_gateway_start_cron_and_housekeeping(runner):
     cron_start_kwargs: Dict[str, Any] = {"adapters": runner.adapters, "loop": asyncio.get_running_loop()}
 
     if isinstance(cron_provider, InProcessCronScheduler) and cron_profile_homes:
-        # Live enumerator: the ticker re-reads profiles/ every cycle so a profile created while
-        # the gateway runs gets its jobs fired without a restart (hot-serve).
+        # Host tickers re-read the served set every cycle for hot-serve. Standalone tickers
+        # keep the launch home captured by the same boot decision.
         cron_start_kwargs["profile_homes"] = lambda: _cron_tick_profile_homes(runner.config)
         # Stand down, per tick, for a profile whose OWN gateway process ticks it.
         cron_start_kwargs["profile_gate"] = _cron_profile_gate
@@ -626,6 +624,9 @@ def _reload_config_keeping_multiplex_verdict(first: GatewayConfig) -> GatewayCon
     else:
         reloaded = load_gateway_config()
     reloaded.multiplex_profiles = first.multiplex_profiles
+    standalone_home = getattr(first, "_standalone_cron_home", None)
+    if standalone_home is not None:
+        reloaded._standalone_cron_home = standalone_home
     reserved = getattr(first, "_runtime_profile_homes", None)
     if reserved:
         reloaded._runtime_profile_homes = reserved

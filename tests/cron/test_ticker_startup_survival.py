@@ -71,6 +71,25 @@ def test_multiplex_ticker_survives_a_raising_gate_without_ticking_ungated(tmp_pa
     assert ticks == [], "a raising gate must not tick the ungated home list"
 
 
+def test_multiplex_ticker_leaves_another_gateways_store_alone_at_startup(tmp_path):
+    from cron.scheduler_provider import InProcessCronScheduler
+
+    own = tmp_path / "default"
+    sibling = tmp_path / "sibling"
+    own.mkdir()
+    sibling.mkdir()
+    stop = threading.Event()
+    stop.set()  # Run startup recovery and heartbeat without entering the tick loop.
+
+    InProcessCronScheduler().start(
+        stop, profile_homes=[("default", own), ("sibling", sibling)],
+        profile_gate=lambda _name, home: home == own,
+    )
+
+    assert (own / "cron" / "ticker_heartbeat").is_file()
+    assert list(sibling.iterdir()) == []
+
+
 def test_housekeeping_restarts_a_dead_ticker(monkeypatch):
     """The supervisor is the outer layer: a ticker that ended without a stop request is respawned
     on the next housekeeping tick; one that ended BECAUSE of the stop request is not."""
