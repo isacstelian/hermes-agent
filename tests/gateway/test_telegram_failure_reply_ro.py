@@ -339,20 +339,42 @@ async def test_telegram_queued_chain_keeps_a_failure_that_is_not_the_three_cases
     assert sent == ["API call failed after 3 retries: HTTP 429: slow down"]
 
 
-@pytest.mark.asyncio
-async def test_telegram_queued_chain_delivers_lease_failure_after_interrupted_stream(
-        monkeypatch, tmp_path):
-    result = {
+LEASE_ERROR = "Session turn lease could not be refreshed; stopping to protect the transcript."
+LEASE_REPLY_RO = (
+    "M-am oprit ca să păstrez istoricul conversației. "
+    "Așteaptă puțin, apoi cere-mi să continui de unde am rămas."
+)
+
+
+def _lease_failure():
+    return {
         "final_response": "", "messages": [], "api_calls": 1, "failed": True,
         "failure_reason": "session_persistence_failed:turn_lease",
-        "error": "Session turn lease could not be refreshed; stopping to protect the transcript.",
+        "error": LEASE_ERROR,
     }
-    sent = await _queued_chain(monkeypatch, tmp_path, Platform.TELEGRAM, result, streaming=True)
+
+
+@pytest.mark.asyncio
+async def test_telegram_delivers_romanian_lease_failure(monkeypatch, tmp_path):
+    sent = await _deliver(monkeypatch, tmp_path, Platform.TELEGRAM, _lease_failure())
+    assert sent == [LEASE_REPLY_RO]
+
+
+@pytest.mark.asyncio
+async def test_slack_keeps_its_storage_failure_reply(monkeypatch, tmp_path):
+    sent = await _deliver(monkeypatch, tmp_path, Platform.SLACK, _lease_failure())
     assert sent == [
         "⚠️ Session storage was temporarily unavailable, so this turn was stopped to protect "
         "your conversation history. Your message should already be saved — please send it "
         "again in a moment."
     ]
+
+
+@pytest.mark.asyncio
+async def test_telegram_queued_chain_delivers_lease_failure_after_interrupted_stream(
+        monkeypatch, tmp_path):
+    sent = await _queued_chain(monkeypatch, tmp_path, Platform.TELEGRAM, _lease_failure(), streaming=True)
+    assert sent == [LEASE_REPLY_RO]
 
 
 # /background: the task's result goes to the chat under the existing "Background task complete" header.
@@ -406,3 +428,9 @@ async def test_background_task_keeps_the_agent_text_elsewhere(monkeypatch):
     assert len(sent) == 1 and BILLING_RAW in sent[0] and "Te rog să-mi scrii" not in sent[0]
     ok = await _background(monkeypatch, Platform.TELEGRAM, {"final_response": "Gata.", "messages": []})
     assert ok == [BACKGROUND_HEADER + "Gata."]
+
+
+@pytest.mark.asyncio
+async def test_telegram_background_task_delivers_romanian_lease_failure(monkeypatch):
+    sent = await _background(monkeypatch, Platform.TELEGRAM, _lease_failure())
+    assert sent == [BACKGROUND_HEADER + LEASE_REPLY_RO]

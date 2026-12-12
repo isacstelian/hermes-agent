@@ -19858,8 +19858,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     agent_result, response, history_len=len(history),
                 )
                 response = _sanitize_gateway_final_response(source.platform, response)
-                from gateway.provider_failure_reply import telegram_provider_failure_reply
-                response = telegram_provider_failure_reply(
+                from gateway.provider_failure_reply import telegram_turn_failure_reply
+                response = telegram_turn_failure_reply(
                     source.platform, agent_result, response, chat_id=source.chat_id,
                     raw=agent_result.get("final_response") or agent_result.get("error"),
                 )
@@ -22201,8 +22201,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             if not response and result and result.get("error"):
                 response = f"Error: {result['error']}"
             if result:
-                from gateway.provider_failure_reply import telegram_provider_failure_reply
-                response = telegram_provider_failure_reply(
+                from gateway.provider_failure_reply import telegram_turn_failure_reply
+                response = telegram_turn_failure_reply(
                     source.platform, result, response, chat_id=source.chat_id,
                     raw=result.get("final_response") or result.get("error"),
                 )
@@ -29036,8 +29036,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     # Same Telegram provider-failure reply as the completed-turn
                     # path in _handle_message_with_agent. The replacement was
                     # never streamed, so it is always sent.
-                    from gateway.provider_failure_reply import telegram_provider_failure_reply
-                    _shown_response = telegram_provider_failure_reply(
+                    from gateway.provider_failure_reply import telegram_turn_failure_reply
+                    _shown_response = telegram_turn_failure_reply(
                         source.platform, _delivery_result, first_response, chat_id=source.chat_id,
                         raw=first_response or _delivery_result.get("error"),
                     )
