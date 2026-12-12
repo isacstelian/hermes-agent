@@ -84,3 +84,26 @@ def test_secondary_profile_is_ticked_with_multiplex_profiles_off(
     )
     served = {name for name, _home in enumerate_homes()}
     assert "secondary" in served, "a secondary profile's cron must still be ticked"
+
+
+def test_standalone_cron_keeps_launch_home_through_config_reload(
+    isolated_profiles, monkeypatch
+):
+    from gateway import run as gateway_run
+    from gateway.run_bootstrap import _reload_config_keeping_multiplex_verdict
+    from gateway.run_idle_exit import _served_homes
+    from hermes_cli.gateway_multiplex_mode import resolve_multiplex_mode
+
+    home = isolated_profiles / "profiles" / "secondary"
+    config_file = home / "config.yaml"
+    config_file.write_text("gateway:\n  standalone: true\n")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    config = gateway_run.load_gateway_config()
+    assert not resolve_multiplex_mode(config).enabled
+
+    # A config edit can affect the next boot. It cannot grant an already running
+    # gateway ownership of other stores on a platform config reload or tick.
+    config_file.write_text("{}\n")
+    reloaded = _reload_config_keeping_multiplex_verdict(config)
+    assert gateway_run._cron_tick_profile_homes(reloaded) == [("secondary", home)]
+    assert _served_homes(types.SimpleNamespace(config=reloaded)) == [home]

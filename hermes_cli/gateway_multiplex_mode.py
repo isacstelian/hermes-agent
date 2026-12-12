@@ -140,7 +140,12 @@ def standalone_launcher_decision(config) -> Optional[MultiplexDecision]:
     """The per-profile opt-out also binds callers supplying an explicit GatewayConfig."""
     if not _standalone_launcher():
         return None
+    from hermes_constants import get_hermes_home
+    from hermes_cli.profiles import get_active_profile_name
+
     config.multiplex_profiles = False
+    # Keep cron ownership with the boot verdict even if config.yaml changes while running.
+    config._standalone_cron_home = (get_active_profile_name() or "default", get_hermes_home())
     return MultiplexDecision(False, "guard", STANDALONE_PROFILE_REASON)
 
 
