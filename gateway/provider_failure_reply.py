@@ -1,9 +1,9 @@
-"""One Romanian reply for a failed turn the person on Telegram cannot act on.
+"""Romanian recovery replies for selected Telegram turn failures.
 
 When the AI provider cannot answer (credits exhausted, a broken response, a safety-filter refusal) the
 turn's final answer is English provider copy with the raw provider text attached. A Telegram chat gets
 this one sentence pair instead; the raw text stays in the gateway log. Every other surface and every other
-failure keeps the text the agent built.
+failure keeps the text the agent built, except for a stopped session lease.
 """
 
 from __future__ import annotations
@@ -19,6 +19,11 @@ logger = logging.getLogger(__name__)
 TELEGRAM_PROVIDER_FAILURE_REPLY_RO = (
     "Îmi pare rău, am o problemă tehnică și n-am putut să-ți răspund.\n\n"
     "Te rog să-mi scrii din nou mai târziu."
+)
+
+TELEGRAM_TURN_LEASE_FAILURE_REPLY_RO = (
+    "M-am oprit ca să păstrez istoricul conversației. "
+    "Așteaptă puțin, apoi cere-mi să continui de unde am rămas."
 )
 
 # ``failure_reason`` stamped by ``_billing_failure_result`` and the max-retries result in
@@ -42,14 +47,19 @@ def is_replaced_provider_failure(agent_result: Mapping[str, Any]) -> bool:
     return str(agent_result.get("error") or "").startswith(_PROVIDER_FAILURE_ERROR_PREFIXES)
 
 
-def telegram_provider_failure_reply(
+def telegram_turn_failure_reply(
     platform: Any, agent_result: Mapping[str, Any], text: str, *, chat_id: Any = None,
     raw: Any = None,
 ) -> str:
-    """``text`` unchanged, or the Romanian reply when a Telegram turn failed on a provider failure.
-
-    The raw provider text (``raw``, else ``text``) goes to the log first, redacted like every chat egress."""
-    if platform != Platform.TELEGRAM or not text or not is_replaced_provider_failure(agent_result):
+    """Replace supported Telegram failure replies and log redacted provider diagnostics."""
+    if platform != Platform.TELEGRAM or not text:
+        return text
+    if (
+        agent_result.get("failed")
+        and agent_result.get("failure_reason") == "session_persistence_failed:turn_lease"
+    ):
+        return TELEGRAM_TURN_LEASE_FAILURE_REPLY_RO
+    if not is_replaced_provider_failure(agent_result):
         return text
     from gateway.run import _redact_gateway_user_facing_secrets
 
