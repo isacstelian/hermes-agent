@@ -306,6 +306,14 @@ def _fleet(monkeypatch, tmp_path, *, current, labels, located,
     monkeypatch.setattr(
         gw, "wait_for_launchd_gateway_supervision", fake_verify_current
     )
+
+    # The fake PIDs (100, 200, ...) can be real processes this user may signal on the
+    # CI host (the GitHub macOS runner), and a live one whose drain timed out reads as a
+    # gateway still doing work, left running instead of kickstarted. The fleet cases
+    # assert routing, not that probe.
+    import hermes_cli.update_cmd_fleet as fleet
+
+    monkeypatch.setattr(fleet, "_restart_left_pending", lambda *_a, **_kw: False)
     return rec
 
 
