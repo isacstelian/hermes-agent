@@ -1,6 +1,7 @@
 """Telegram outage contracts through real media handlers, caches and SDK messages."""
 
 import asyncio
+import importlib.machinery
 import logging
 import sys
 from pathlib import Path
@@ -15,6 +16,11 @@ from telegram.error import BadRequest, RetryAfter, TimedOut
 from gateway.config import PlatformConfig
 from gateway.platforms.base import SendResult
 from plugins.platforms.telegram.adapter import TelegramAdapter
+
+# The real SDK, not the gateway conftest stub: only the e2e job installs the `messaging` extra
+# (tests.yml "Run messaging-gated gateway cases").
+pytestmark = pytest.mark.skipif(importlib.machinery.PathFinder.find_spec("telegram") is None,
+                                reason="python-telegram-bot not installed (on-demand extra)")
 
 
 @pytest.fixture(autouse=True)
