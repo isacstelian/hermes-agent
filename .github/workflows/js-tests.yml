@@ -19,8 +19,10 @@ jobs:
     #
     # One larger runner installs one time. vitest, tsc and eslint each size
     # their own worker pool from the core count.
+    # The GitHub-hosted runner has 4 cores: the checks took 29m46s in run
+    # 49108209233 and hit the old 30-minute limit in run 49112768445.
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:
