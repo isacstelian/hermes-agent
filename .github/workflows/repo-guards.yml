@@ -186,9 +186,11 @@ jobs:
 
       # ── python or catalog lane: contributor attribution ───────────────────────────────────
 
+      # The mapping feeds upstream's release-note attribution, measured from origin/main. A fork
+      # has neither those release notes nor an up-to-date main, so it only checks upstream.
       - name: Check for unmapped contributor emails
         id: check-emails
-        if: ${{ !cancelled() && (inputs.python || inputs.catalog) }}
+        if: ${{ !cancelled() && (inputs.python || inputs.catalog) && github.repository == 'NousResearch/hermes-agent' }}
         run: python3 scripts/ci/check_contributor_emails.py
 
       - name: Upload review status artifact (contributor check)
