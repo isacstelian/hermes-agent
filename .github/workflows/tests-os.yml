@@ -92,9 +92,16 @@ jobs:
             runner: macos-latest
             marker: macos
             slice: 2/2
-          - name: Windows-only tests
+          - name: Windows-only tests (1/2)
             runner: windows-2025
             marker: windows
+            timeout: 60
+            slice: 1/2
+          - name: Windows-only tests (2/2)
+            runner: windows-2025
+            marker: windows
+            timeout: 60
+            slice: 2/2
           - name: Windows-only tests (arm64, 1/2)
             runner: windows-11-arm
             marker: windows
@@ -211,7 +218,9 @@ jobs:
         env:
           # These files spawn nested PowerShell trees. CPU-count parallelism
           # starves cold child startup before the fixture's idle deadline.
-          HERMES_TEST_WORKERS: ${{ matrix.marker == 'windows' && (runner.arch == 'ARM64' && '16' || '16') || '' }}
+          # Upstream ran 16 workers on 32 vCPU; the GitHub-hosted Windows runners
+          # have 4, so half of them again: 2 workers, and two slices per arch.
+          HERMES_TEST_WORKERS: ${{ matrix.marker == 'windows' && '2' || '' }}
           HERMES_TEST_SLICE: ${{ matrix.slice || '' }}
           # Belt-and-suspenders with tests/conftest.py's env blanking: no
           # test may reach a real provider API.
