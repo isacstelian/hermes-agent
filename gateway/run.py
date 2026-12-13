@@ -1522,7 +1522,6 @@ def _cron_tick_profile_homes(config: object) -> list[tuple[str, Path]]:
     standalone_home = getattr(config, "_standalone_cron_home", None)
     if standalone_home is not None:
         return [standalone_home]
-
     from hermes_cli.profiles import get_active_profile_name, get_profile_dir
 
     homes = _multiplex_profile_homes(config)
