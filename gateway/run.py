@@ -4207,6 +4207,8 @@ def _housekeeping_checkpoint_prune() -> None:
 def _drain_restart_safe_cron_deliveries(adapters, loop, runner=None) -> None:
     """Drain each profile's worker queue through its matching live adapters. A credential-less satellite
     profile (no bot of its own) drains through the primary's adapters routed by its own profile routes."""
+    if runner is not None and not getattr(runner, "_cron_started", True):
+        return
     from cron import scheduler as cron_scheduler
     from cron import scheduler_preflight as sched_preflight
 
@@ -4257,7 +4259,9 @@ def _start_gateway_housekeeping(
     # Low disk + auto-prune undecided: ask on the home channel (two syscalls; snoozed per post).
     chores.append((1, "Auto-prune low-disk prompt", lambda: maybe_post_auto_prune_prompt(runner, loop)))
     if cron_provider is not None:
-        chores.append((5, "Misfire catch-up sweep", lambda: _housekeeping_misfire_catch_up(cron_provider, adapters, loop)))
+        chores.append((5, "Misfire catch-up sweep", lambda: (
+            _housekeeping_misfire_catch_up(cron_provider, adapters, loop)
+            if getattr(runner, "_cron_started", True) else None)))
     if cron_thread is not None:
         # The ticker's own guards keep its loop alive; this is the outer layer for a thread that has
         # already ended (#111010). Runs every tick so the outage is bounded by one housekeeping interval.
