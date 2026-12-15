@@ -928,6 +928,15 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
             recover_api_turns(adapter)
         self._sync_voice_mode_state_to_adapter(adapter)
         self._bind_voice_input_callback(adapter)
+        self._maybe_start_held_cron(platform)
+
+    def _maybe_start_held_cron(self, platform) -> None:
+        """Release a startup cron hold when the first messaging adapter reconnects."""
+        if platform in {Platform.LOCAL, Platform.API_SERVER, Platform.WEBHOOK}:
+            return
+        starter = getattr(self, "_start_held_cron", None)
+        if starter is not None:
+            starter()
 
     async def _install_reconnected_adapter(self, platform, adapter) -> None:
         """Publish a freshly reconnected primary adapter and replay what it missed while down."""
@@ -1449,6 +1458,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
                 self._schedule_secondary_profile_startup_reconnect(profile_name, platform, adapter)
                 return 0
             profile_map[platform] = adapter
+            self._maybe_start_held_cron(platform)
         finally:
             self._release_secondary_claims(profile_name, platform, adapter)
         self._sync_voice_mode_state_to_adapter(adapter)

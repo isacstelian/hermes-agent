@@ -504,16 +504,50 @@ def _start_gateway_start_cron_and_housekeeping(runner):
     from cron.scheduler_thread import SupervisedTickerThread
     cron_thread = SupervisedTickerThread(
         cron_provider.start, args=(cron_stop,), kwargs=cron_start_kwargs, stop_event=cron_stop)
-    from gateway.runtime_ownership import process_ownership
-    process_ownership.start_writer(cron_thread)
-
     # Gateway-only housekeeping runs independently of the cron provider; shares cron_stop for shutdown.
     housekeeping_thread = threading.Thread(
         target=_start_gateway_housekeeping, args=(cron_stop,),
         kwargs={"adapters": runner.adapters, "loop": asyncio.get_running_loop(),
                 "cron_provider": cron_provider, "runner": runner, "cron_thread": cron_thread},
         daemon=True, name="gateway-housekeeping")
-    process_ownership.start_writer(housekeeping_thread)
+
+    configured_messaging = getattr(runner, "_startup_messaging_platform_count", None)
+    connected_messaging = getattr(runner, "_startup_connected_messaging_count", None)
+    if configured_messaging is None or connected_messaging is None:
+        from gateway.config import Platform
+        non_messaging = {Platform.LOCAL, Platform.API_SERVER, Platform.WEBHOOK}
+        configured_messaging = sum(
+            1 for platform, platform_config in getattr(runner.config, "platforms", {}).items()
+            if platform_config.enabled and platform not in non_messaging
+        )
+        connected_messaging = sum(
+            1 for platform in runner.adapters if platform not in non_messaging
+        )
+    hold_cron = configured_messaging > 0 and connected_messaging <= 0
+    runner._cron_started = not hold_cron
+
+    from gateway.runtime_ownership import process_ownership
+    if hold_cron:
+        logger.warning(
+            "cron held: no messaging adapter connected for %d configured platform(s)",
+            configured_messaging,
+        )
+        started = False
+
+        def start_held_cron() -> None:
+            nonlocal started
+            if started or cron_stop.is_set():
+                return
+            started = True
+            runner._cron_started = True
+            logger.info("Cron scheduler starting after a messaging adapter connected")
+            process_ownership.start_writer(cron_thread)
+
+        runner._start_held_cron = start_held_cron
+        process_ownership.start_writer(housekeeping_thread)
+    else:
+        process_ownership.start_writer(cron_thread)
+        process_ownership.start_writer(housekeeping_thread)
     return cron_stop, cron_provider, cron_thread, housekeeping_thread
 
 
