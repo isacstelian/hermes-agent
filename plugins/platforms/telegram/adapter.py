@@ -10673,6 +10673,11 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
                 # path only (run.py emits a path-pointing context note).
                 MAX_TEXT_INJECT_BYTES = 100 * 1024
                 _is_text = ext in _TEXT_INJECT_EXTENSIONS or (doc_mime or "").startswith("text/")
+                if _is_text:
+                    # run.py adds a context note after the adapter returns. Keep
+                    # the note truthful when the size cap or UTF-8 validation
+                    # prevents inline content from being added here.
+                    event.metadata["document_content_inlined"] = False
                 if _is_text and len(raw_bytes) <= MAX_TEXT_INJECT_BYTES:
                     try:
                         text_content = raw_bytes.decode("utf-8")
@@ -10683,6 +10688,7 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
                             event.text = f"{injection}\n\n{event.text}"
                         else:
                             event.text = injection
+                        event.metadata["document_content_inlined"] = True
                     except UnicodeDecodeError:
                         # Binary file — agent has the cached path and can use
                         # terminal/read_file against it. No inline injection.
