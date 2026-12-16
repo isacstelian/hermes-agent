@@ -27,6 +27,17 @@ class TestTextDocumentNote:
         assert "/cache/doc_notes.txt" in note
         assert "included below" in note
 
+    def test_text_note_reports_omitted_content(self):
+        note = _build_document_context_note(
+            "large.html",
+            "/cache/doc_large.html",
+            "text/html",
+            content_inlined=False,
+        )
+        assert "content was omitted" in note.lower()
+        assert "included below" not in note.lower()
+        assert "/cache/doc_large.html" in note
+
 
 class TestBinaryDocumentNote:
     @pytest.mark.parametrize(

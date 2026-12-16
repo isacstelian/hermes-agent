@@ -278,6 +278,7 @@ class TestDocumentDownloadBlock:
         event = adapter.handle_message.call_args[0][0]
         assert "Hello from a text file" in event.text
         assert "[Content of notes.txt]" in event.text
+        assert event.metadata["document_content_inlined"] is True
 
     @pytest.mark.asyncio
     async def test_supported_md_injects_content(self, adapter):
@@ -329,6 +330,7 @@ class TestDocumentDownloadBlock:
         assert len(event.media_urls) == 1
         # Content should NOT be injected
         assert "[Content of" not in (event.text or "")
+        assert event.metadata["document_content_inlined"] is False
 
 
     @pytest.mark.asyncio

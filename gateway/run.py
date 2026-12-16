@@ -2955,11 +2955,19 @@ def _build_media_placeholder(event) -> str:
     return "\n".join(parts)
 
 
-def _build_document_context_note(display_name: str, agent_path: str, mtype: str) -> str:
+def _build_document_context_note(
+    display_name: str,
+    agent_path: str,
+    mtype: str,
+    *,
+    content_inlined: Optional[bool] = None,
+) -> str:
     """Context note prepended to a user turn when they attach a document.
 
-    Text documents (``text/*``) have their content inlined upstream by the
-    platform adapter, so the note just confirms that and records the path.
+    Text documents (``text/*``) normally have their content inlined upstream by
+    the platform adapter. When the adapter reports that it omitted the content,
+    the note records that fact and the cached path instead of claiming content
+    follows.
 
     Binary documents (PDF, DOCX, XLSX, …) cannot be inlined as text. The note
     must tell the agent to *extract* the text itself before answering — earlier
@@ -2968,6 +2976,12 @@ def _build_document_context_note(display_name: str, agent_path: str, mtype: str)
     "unreadable" to the agent even though it has the tools to read them.
     """
     if mtype.startswith("text/"):
+        if content_inlined is False:
+            return (
+                f"[The user sent a text document: '{display_name}'. "
+                f"Its content was omitted from this message. "
+                f"The file is saved at: {agent_path}; read it from that path.]"
+            )
         return (
             f"[The user sent a text document: '{display_name}'. "
             f"Its content has been included below. "
@@ -17895,7 +17909,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 # cache directories are auto-mounted at /root/.hermes/cache/* by get_cache_directory_mounts().
                 agent_path = to_agent_visible_cache_path(path)
 
-                context_note = _build_document_context_note(display_name, agent_path, mtype)
+                metadata = getattr(event, "metadata", None) or {}
+                content_inlined = metadata.get("document_content_inlined")
+                context_note = _build_document_context_note(
+                    display_name,
+                    agent_path,
+                    mtype,
+                    content_inlined=content_inlined,
+                )
                 message_text = f"{context_note}\n\n{message_text}"
 
         # Discord: surface the triggering message id per-turn on the user
