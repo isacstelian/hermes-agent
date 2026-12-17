@@ -168,6 +168,21 @@ async def test_started_gateway_is_accepted_immediately(adapter, provider):
 
 
 @pytest.mark.asyncio
+async def test_held_gateway_fire_is_retryable_and_never_claimed(adapter, provider):
+    """A started gateway whose cron scheduler is held must not admit external fires."""
+    runner = SimpleNamespace(
+        _draining=False, _external_drain_active=False, _running=True,
+        _cron_started=False, adapters={"relay": object()},
+    )
+
+    resp = await _post_fire(adapter, runner)
+
+    assert resp.status == 503 and resp.headers["Retry-After"] == "60"
+    assert (await resp.json())["error"] == "gateway unreachable; retry"
+    assert provider.claimed == [] and provider.fired == []
+
+
+@pytest.mark.asyncio
 async def test_slow_token_verify_spends_the_startup_budget(adapter, provider, monkeypatch):
     """The budget runs from handler entry: a slow JWKS fetch plus a full wait would outlast the dashboard
     forwarder's timeout, NAS would retry while this handler still ran the job, and it would run twice."""

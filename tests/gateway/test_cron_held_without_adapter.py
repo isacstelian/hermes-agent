@@ -112,3 +112,72 @@ def test_zero_enabled_messaging_platforms_still_start_cron(tmp_path, monkeypatch
 
     assert len(_CapturedTicker.starts) == 1
     cron_stop.set()
+
+
+def test_live_secondary_adapter_seen_before_cron_hold_setup(tmp_path, monkeypatch):
+    """A reconnect published before bootstrap installs the release callback still starts cron."""
+    from cron import scheduler_thread
+    from gateway import run as gateway_run
+
+    _CapturedTicker.starts = []
+    monkeypatch.setattr(scheduler_thread, "SupervisedTickerThread", _CapturedTicker)
+    monkeypatch.setattr(gateway_run, "_cron_tick_profile_homes", lambda _cfg: [])
+    monkeypatch.setattr(gateway_run, "_start_gateway_housekeeping", lambda *_a, **_kw: None)
+    runner, _jobs, _deliveries = _runner(tmp_path, messaging_platforms=1)
+    runner._profile_adapters = {"coder": {Platform.TELEGRAM: object()}}
+
+    async def start():
+        return gateway_run._start_gateway_start_cron_and_housekeeping(runner)
+
+    cron_stop, *_rest = asyncio.run(start())
+    assert runner._cron_started is True
+    assert runner._cron_held is False
+    assert len(_CapturedTicker.starts) == 1
+    cron_stop.set()
+
+
+def test_real_start_with_missing_telegram_adapter_holds_profile_cron(tmp_path, monkeypatch, caplog):
+    """The requirements-not-met startup path leaves the profile cron stores byte-for-byte unchanged."""
+    import hashlib
+
+    from gateway.config import GatewayConfig, PlatformConfig
+    from gateway.run import GatewayRunner
+
+    home = tmp_path / "board"
+    (home / "cron").mkdir(parents=True)
+    jobs = home / "cron" / "jobs.json"
+    deliveries = home / "cron" / "deliveries.db"
+    jobs.write_text('[{"id":"board-job","next_run_at":"2026-12-15T00:00:00+00:00"}]\n')
+    deliveries.write_bytes(b"before\n")
+    before = tuple(hashlib.sha256(path.read_bytes()).hexdigest() for path in (jobs, deliveries))
+
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    from cron import scheduler_thread
+    monkeypatch.setattr(scheduler_thread, "SupervisedTickerThread", _CapturedTicker)
+    from gateway import run as gateway_run
+    monkeypatch.setattr(gateway_run, "_cron_tick_profile_homes", lambda _cfg: [])
+    monkeypatch.setattr(gateway_run, "_start_gateway_housekeeping", lambda *_a, **_kw: None)
+    runner = GatewayRunner(GatewayConfig(
+        platforms={Platform.TELEGRAM: PlatformConfig(enabled=True, token="***")},
+        sessions_dir=home / "sessions",
+    ))
+    monkeypatch.setattr(runner, "_create_adapter", lambda *_args: None)
+    async def no_secondary_profiles():
+        return 0
+    monkeypatch.setattr(runner, "_start_secondary_profile_adapters", no_secondary_profiles)
+    _CapturedTicker.starts = []
+
+    async def start():
+        assert await runner.start() is True
+        return gateway_run._start_gateway_start_cron_and_housekeeping(runner)
+
+    with caplog.at_level("WARNING", logger="gateway.run"):
+        cron_stop, *_rest = asyncio.run(start())
+    try:
+        assert runner._cron_started is False
+        assert _CapturedTicker.starts == []
+        assert tuple(hashlib.sha256(path.read_bytes()).hexdigest() for path in (jobs, deliveries)) == before
+        assert any("cron held" in record.message for record in caplog.records)
+    finally:
+        cron_stop.set()
+        asyncio.run(runner.stop())

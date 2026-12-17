@@ -466,7 +466,8 @@ def _housekeeping_misfire_catch_up(cron_provider, adapters, loop) -> None:
 def _start_gateway_start_cron_and_housekeeping(runner):
     """Start the cron scheduler thread + gateway housekeeping thread; returns
     ``(cron_stop, cron_provider, cron_thread, housekeeping_thread)``."""
-    from gateway.run import (Dict, Platform, _cron_profile_gate, _cron_tick_profile_homes, _start_gateway_housekeeping, asyncio, logger, threading)
+    from gateway.run import (Dict, _cron_profile_gate, _cron_tick_profile_homes, _start_gateway_housekeeping, asyncio, logger, threading)
+    from gateway.platforms._shared import NON_MESSAGING_PLATFORMS
     # The event loop is passed so cron delivery can use live adapters (E2EE support).
     from cron.scheduler_provider import (
         InProcessCronScheduler, resolve_cron_scheduler, scheduler_for_profile_mode)
@@ -523,20 +524,25 @@ def _start_gateway_start_cron_and_housekeeping(runner):
     configured_messaging = getattr(runner, "_startup_messaging_platform_count", None)
     connected_messaging = getattr(runner, "_startup_connected_messaging_count", None)
     if configured_messaging is None or connected_messaging is None:
-        non_messaging = {Platform.LOCAL, Platform.API_SERVER, Platform.WEBHOOK}
         configured_messaging = sum(
             1 for platform, platform_config in getattr(runner.config, "platforms", {}).items()
-            if platform_config.enabled and platform not in non_messaging
+            if platform_config.enabled and getattr(platform, "value", platform) not in NON_MESSAGING_PLATFORMS
         )
     # Startup can still be wiring secondary profiles here. Re-read the live maps immediately before
     # deciding the hold so a reconnect published during that window cannot be lost.
     live_maps = [runner.adapters, *((getattr(runner, "_profile_adapters", None) or {}).values())]
     connected_messaging = sum(
         1 for adapter_map in live_maps for platform in adapter_map
-        if platform not in {Platform.LOCAL, Platform.API_SERVER, Platform.WEBHOOK}
+        if getattr(platform, "value", platform) not in NON_MESSAGING_PLATFORMS
     )
     hold_cron = configured_messaging > 0 and connected_messaging <= 0
+    runner._cron_held = hold_cron
     runner._cron_started = not hold_cron
+    if hold_cron:
+        update_status = getattr(runner, "_update_runtime_status", None)
+        serving_state = getattr(runner, "_serving_state", None)
+        if callable(update_status) and callable(serving_state):
+            update_status(serving_state())
 
     from gateway.runtime_ownership import process_ownership
     if hold_cron:
@@ -551,7 +557,11 @@ def _start_gateway_start_cron_and_housekeeping(runner):
             if started or cron_stop.is_set():
                 return
             started = True
+            runner._cron_held = False
             runner._cron_started = True
+            update_status = getattr(runner, "_update_runtime_status", None)
+            if callable(update_status):
+                update_status(runner._serving_state())
             logger.info("Cron scheduler starting after a messaging adapter connected")
             process_ownership.start_writer(cron_thread)
 
