@@ -523,15 +523,18 @@ def _start_gateway_start_cron_and_housekeeping(runner):
     configured_messaging = getattr(runner, "_startup_messaging_platform_count", None)
     connected_messaging = getattr(runner, "_startup_connected_messaging_count", None)
     if configured_messaging is None or connected_messaging is None:
-        from gateway.config import Platform
         non_messaging = {Platform.LOCAL, Platform.API_SERVER, Platform.WEBHOOK}
         configured_messaging = sum(
             1 for platform, platform_config in getattr(runner.config, "platforms", {}).items()
             if platform_config.enabled and platform not in non_messaging
         )
-        connected_messaging = sum(
-            1 for platform in runner.adapters if platform not in non_messaging
-        )
+    # Startup can still be wiring secondary profiles here. Re-read the live maps immediately before
+    # deciding the hold so a reconnect published during that window cannot be lost.
+    live_maps = [runner.adapters, *((getattr(runner, "_profile_adapters", None) or {}).values())]
+    connected_messaging = sum(
+        1 for adapter_map in live_maps for platform in adapter_map
+        if platform not in {Platform.LOCAL, Platform.API_SERVER, Platform.WEBHOOK}
+    )
     hold_cron = configured_messaging > 0 and connected_messaging <= 0
     runner._cron_started = not hold_cron
 
