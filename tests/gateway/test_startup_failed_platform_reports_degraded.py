@@ -64,6 +64,17 @@ class _HealthyAdapter(BasePlatformAdapter):
         return {"id": chat_id}
 
 
+class _RetryableStartupAdapter(_HealthyAdapter):
+    """Fails only during boot, then can be replaced by the reconnect watcher."""
+
+    async def connect(self, *, is_reconnect: bool = False) -> bool:
+        self._set_fatal_error(
+            "telegram_connect_error", "Telegram startup failed: temporary DNS resolution failure.",
+            retryable=True,
+        )
+        return False
+
+
 def _runner(monkeypatch, tmp_path, platforms, create_adapter) -> GatewayRunner:
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     # Only the bundled bluebubbles plugin counts as registered here, so a None adapter elsewhere is the
@@ -269,6 +280,81 @@ async def test_every_platform_connected_still_reports_a_normal_run(monkeypatch, 
 
 
 @pytest.mark.asyncio
+async def test_reconnected_adapter_releases_cron_hold_and_runtime_degraded_state(monkeypatch, tmp_path):
+    """A retryable startup failure holds cron, then the real primary reconnect releases it once."""
+    from cron import scheduler_thread
+    from tests.gateway.test_cron_held_without_adapter import _CapturedTicker
+
+    runner = _runner(
+        monkeypatch, tmp_path, {Platform.TELEGRAM: PlatformConfig(enabled=True, token="***")},
+        lambda platform, platform_config: _RetryableStartupAdapter(),
+    )
+    monkeypatch.setattr(scheduler_thread, "SupervisedTickerThread", _CapturedTicker)
+    from gateway import run as gateway_run
+    monkeypatch.setattr(gateway_run, "_cron_tick_profile_homes", lambda _cfg: [])
+    monkeypatch.setattr(gateway_run, "_start_gateway_housekeeping", lambda *_a, **_kw: None)
+    _CapturedTicker.starts = []
+
+    async def start_and_bootstrap():
+        assert await runner.start() is True
+        return gateway_run._start_gateway_start_cron_and_housekeeping(runner)
+
+    cron_stop, *_rest = await start_and_bootstrap()
+    try:
+        assert runner._cron_started is False
+        assert read_runtime_status()["gateway_state"] == "degraded"
+        await runner._install_reconnected_adapter(Platform.TELEGRAM, _HealthyAdapter())
+        assert runner._cron_started is True
+        assert runner._cron_held is False
+        assert len(_CapturedTicker.starts) == 1
+        assert read_runtime_status()["gateway_state"] == "running"
+    finally:
+        cron_stop.set()
+        await runner.stop()
+
+
+@pytest.mark.asyncio
+async def test_secondary_profile_reconnect_releases_cron_hold_once(monkeypatch, tmp_path):
+    """The secondary reconnect lane publishes its adapter through the same one-shot cron release."""
+    from cron import scheduler_thread
+    from tests.gateway.test_cron_held_without_adapter import _CapturedTicker
+    from gateway import run as gateway_run
+
+    runner = _runner(
+        monkeypatch, tmp_path, {Platform.TELEGRAM: PlatformConfig(enabled=True, token="***")},
+        lambda platform, platform_config: _HealthyAdapter(),
+    )
+    runner._profile_adapters = {"worker": {}}
+    runner._profile_failed_platforms = {}
+    runner._running = True
+    runner._sync_voice_mode_state_to_adapter = lambda _adapter: None
+    runner._redeliver_failed_obligations_for_platform = AsyncMock()
+    runner._schedule_restart_notice_replay = lambda: None
+    runner._schedule_resume_pending_sessions = lambda **_kwargs: None
+    monkeypatch.setattr(scheduler_thread, "SupervisedTickerThread", _CapturedTicker)
+    monkeypatch.setattr(gateway_run, "_cron_tick_profile_homes", lambda _cfg: [])
+    monkeypatch.setattr(gateway_run, "_start_gateway_housekeeping", lambda *_a, **_kw: None)
+    _CapturedTicker.starts = []
+
+    async def reconnect_attempt(_profile_name, _platform, _predecessor):
+        return _HealthyAdapter(), True
+
+    runner._secondary_reconnect_attempt = reconnect_attempt
+
+    async def scenario():
+        cron_stop, *_rest = gateway_run._start_gateway_start_cron_and_housekeeping(runner)
+        await runner._run_secondary_profile_reconnect("worker", Platform.TELEGRAM)
+        return cron_stop
+
+    cron_stop = await scenario()
+    assert runner._cron_started is True
+    assert runner._cron_held is False
+    assert runner._profile_adapters["worker"][Platform.TELEGRAM] is not None
+    assert len(_CapturedTicker.starts) == 1
+    cron_stop.set()
+
+
+@pytest.mark.asyncio
 async def test_missing_adapter_degrades_only_the_unserved_enabled_platform(monkeypatch, tmp_path):
     """An enabled missing plugin must appear in status even when a sibling connects."""
     runner = _runner(
@@ -298,6 +384,19 @@ async def test_missing_adapter_degrades_only_the_unserved_enabled_platform(monke
         assert list(runner._failed_platforms) == [Platform.DISCORD]  # the reconnect watcher owns it
     finally:
         await runner.stop()
+
+
+def test_missing_credentials_warning_says_cron_stays_held_until_restart(monkeypatch, tmp_path, caplog):
+    """A configured platform with no reconnect queue explains why cron remains held."""
+    runner = _runner(
+        monkeypatch, tmp_path, {Platform.TELEGRAM: PlatformConfig(enabled=True, token="***")},
+        lambda platform, platform_config: None,
+    )
+    runner._startup_messaging_platform_count = 1
+    with caplog.at_level(logging.WARNING, logger="gateway.run"):
+        assert runner._start_handle_no_connections(0, 1, [], []) is False
+    assert any("no configured messaging platform will be retried; cron stays held until restart" in record.message.lower()
+               for record in caplog.records)
 
 
 @pytest.mark.asyncio

@@ -21,6 +21,7 @@ from agent.i18n import t
 from gateway.config import Platform
 from gateway.delivery import looks_like_telegram_private_chat_id, prime_revived_egress
 from gateway.platforms.base import BasePlatformAdapter
+from gateway.platforms._shared import NON_MESSAGING_PLATFORMS
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource, build_session_key
 from gateway.restart import (
@@ -39,11 +40,9 @@ if TYPE_CHECKING:
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
-# These transports do not provide a messaging delivery path. A connected API/local/webhook adapter must
-# not release the cron hold for a configured Telegram/Discord/etc. platform.
-_NON_MESSAGING_PLATFORMS = frozenset({Platform.LOCAL, Platform.API_SERVER, Platform.WEBHOOK})
 # What adapters' ``get_chat_info`` reports for a chat every member reads (a handoff home that is no DM).
 _HANDOFF_SHARED_CHAT_TYPES = frozenset({"group", "channel", "forum", "room", "supergroup", "thread"})
+
 
 def recover_left_core_in(home: Path, *, hydrate_secrets: bool = True) -> list[str]:
     """Install the catalog plugin of every feature that left core (Home Assistant) *home* uses, and every
@@ -109,13 +108,15 @@ class GatewayStartupMixin:
     # A configured platform failed non-retryably this boot and is parked: every "we are serving"
     # status stamp (startup, drain release, scale-to-zero wake) must say ``degraded``, not ``running``.
     _startup_parked_platforms: bool = False
+    # Cron is held while configured messaging platforms have no connected adapter.
+    _cron_held: bool = False
     # A startup platform failure was a live foreign token/profile holder (exit 78 when nothing else runs).
     _startup_ownership_conflict: bool = False
     # A secondary-profile platform is queued to retry once the gateway runs: exiting 78 would strand it.
     _startup_secondary_retry_queued: bool = False
 
     def _serving_state(self) -> str:
-        return "degraded" if self._startup_parked_platforms else "running"
+        return "degraded" if self._startup_parked_platforms or self._cron_held else "running"
 
     def _park_last_fatal_platform(self, adapter) -> bool:
         """Mid-run twin of the all-fatal startup case: the last platform failed non-retryably, so park it
@@ -1046,9 +1047,9 @@ class GatewayStartupMixin:
             allow_all_vars += [e.allow_all_env for e in entries if e.allow_all_env]
         # An API-server/webhook/local-only gateway has no messaging sender to gate, so the
         # reminder would be unactionable monitoring noise (#115439).
-        non_messaging = {Platform.LOCAL, Platform.API_SERVER, Platform.WEBHOOK}
         has_messaging = any(
-            cfg.enabled and platform not in non_messaging for platform, cfg in self.config.platforms.items()
+            cfg.enabled and getattr(platform, "value", platform) not in NON_MESSAGING_PLATFORMS
+            for platform, cfg in self.config.platforms.items()
         )
         if has_messaging and not any(os.getenv(v) for v in allowed_vars) and not any(
             os.getenv(v, "").lower() in {"true", "1", "yes"} for v in allow_all_vars
@@ -1449,7 +1450,7 @@ class GatewayStartupMixin:
         if connected_messaging_count is None:
             connected_messaging_count = connected_count
         if messaging_platform_count > 0 and connected_messaging_count <= 0:
-            self._startup_parked_platforms = True
+            self._cron_held = True
         if connected_count != 0:
             if startup_nonretryable_errors:
                 # Parked fatal failures never heal on their own, so the platforms still serving must
@@ -1520,13 +1521,17 @@ class GatewayStartupMixin:
             _write_runtime_status_quiet(gateway_state="degraded", exit_reason=None)
         # No adapter for any enabled platform: fleet nodes share one config.yaml but hold a subset of
         # credentials, so degrade gracefully.
+        retry_note = (
+            " No configured messaging platform will be retried; cron stays held until restart."
+            if messaging_platform_count > 0 and not startup_retryable_errors else ""
+        )
         logger.warning(
             # Fleet deployments share one config.yaml while nodes hold only a subset of credentials. Keep
             # the gateway alive; the scheduler gate above decides whether cron can run on this node (#5196).
             "No adapter could be created for any of the %d configured platform(s). "
             "Check that required dependencies are installed and credentials are set. "
             "Gateway will continue running; platforms whose plugin may still register are queued "
-            "for background retry.", enabled_platform_count,
+            "for background retry.%s", enabled_platform_count, retry_note,
         )
         return False
 
@@ -1723,7 +1728,7 @@ class GatewayStartupMixin:
         self._start_startup_warmup()
         startup_nonretryable_errors: list[str] = []
         startup_retryable_errors: list[str] = []
-        self._startup_parked_platforms = False  # fresh boot: no platform has failed yet
+        self._startup_parked_platforms = self._cron_held = False  # fresh boot: no platform has failed yet
         self._startup_ownership_conflict = self._startup_secondary_retry_queued = False
         (
             _aborted, enabled_platform_count, _multiplex_skipped_platforms, _pending_connects
@@ -1748,11 +1753,13 @@ class GatewayStartupMixin:
         configs = [self.config, *(getattr(self, "_profile_configs", None) or {}).values()]
         self._startup_messaging_platform_count = sum(
             1 for config in configs for platform, platform_config in getattr(config, "platforms", {}).items()
-            if platform_config.enabled and platform not in _NON_MESSAGING_PLATFORMS
-        ) - sum(platform not in _NON_MESSAGING_PLATFORMS for platform in _multiplex_skipped_platforms)
+            if platform_config.enabled and getattr(platform, "value", platform) not in NON_MESSAGING_PLATFORMS
+        ) - sum(getattr(platform, "value", platform) not in NON_MESSAGING_PLATFORMS
+                for platform in _multiplex_skipped_platforms)
         maps = [self.adapters, *((getattr(self, "_profile_adapters", None) or {}).values())]
         self._startup_connected_messaging_count = sum(
-            1 for adapter_map in maps for platform in adapter_map if platform not in _NON_MESSAGING_PLATFORMS
+            1 for adapter_map in maps for platform in adapter_map
+            if getattr(platform, "value", platform) not in NON_MESSAGING_PLATFORMS
         )
         if self._start_handle_no_connections(
             connected_count, enabled_platform_count, startup_retryable_errors, startup_nonretryable_errors

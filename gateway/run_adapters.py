@@ -26,6 +26,7 @@ from gateway.config import (
     platform_binds_port as _platform_binds_port,
 )
 from gateway.platforms.base import BasePlatformAdapter
+from gateway.platforms._shared import NON_MESSAGING_PLATFORMS
 from gateway.platforms.helpers import carry_inbound_dedup, hand_over_held_inbound
 from gateway.run_adapters_recovery import (
     GatewaySecondaryReconnectMixin,
@@ -932,11 +933,19 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
 
     def _maybe_start_held_cron(self, platform) -> None:
         """Release a startup cron hold when the first messaging adapter reconnects."""
-        if platform in {Platform.LOCAL, Platform.API_SERVER, Platform.WEBHOOK}:
+        if getattr(platform, "value", platform) in NON_MESSAGING_PLATFORMS:
             return
         starter = getattr(self, "_start_held_cron", None)
         if starter is not None:
             starter()
+        elif getattr(self, "_cron_held", False):
+            # The adapter may connect while startup is still wiring and before bootstrap installs the
+            # one-shot starter. The live adapter map is the pending release; clear only the status hold.
+            self._cron_held = False
+            update_status = getattr(self, "_update_runtime_status", None)
+            serving_state = getattr(self, "_serving_state", None)
+            if callable(update_status) and callable(serving_state):
+                update_status(serving_state())
 
     async def _install_reconnected_adapter(self, platform, adapter) -> None:
         """Publish a freshly reconnected primary adapter and replay what it missed while down."""

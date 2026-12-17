@@ -75,7 +75,7 @@ class _Runner:
 
 
 def _forward_through_real_socket(monkeypatch, provider, authorization, *, scheduler=None, profile_home=None,
-                                 during=None):
+                                 during=None, cron_started=True):
     """Real ``_forward_cron_fire_to_gateway`` -> real control socket -> real ``cron-fire`` verb.
     *scheduler* is what bootstrap started (default: *provider*); *during* runs on a thread while the
     hand-off is in flight."""
@@ -87,6 +87,7 @@ def _forward_through_real_socket(monkeypatch, provider, authorization, *, schedu
     monkeypatch.setattr(web_server_cron, "_gateway_listener", lambda _p, _h: (False, "default", home))
     runner = _Runner()
     runner._cron_provider = scheduler or provider
+    runner._cron_started = cron_started
     if profile_home is not None:
         runner.served = {str(profile_home): "worker"}
 
@@ -118,6 +119,15 @@ def test_dashboard_fire_runs_the_job_with_no_api_server(monkeypatch):
     assert provider.fired_with == {"job": "job1", "adapters": runner.adapters}
     # The slot NAS armed rides the hand-off, so a redelivery of a slot already run loses its claim.
     assert provider.occurrences == ["2026-12-01T09:00:00+00:00"]
+
+
+def test_held_gateway_fire_is_refused_before_provider_claim(monkeypatch):
+    provider = _Provider()
+    answer, _runner = _forward_through_real_socket(
+        monkeypatch, provider, "Bearer good", cron_started=False)
+
+    assert answer == (503, {"error": "gateway unreachable; retry", "job_id": "job1"})
+    assert provider.claimed == [] and not provider.fired.is_set()
 
 
 def test_a_fire_being_claimed_counts_as_gateway_work_until_its_run_ends(monkeypatch):

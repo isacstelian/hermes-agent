@@ -25,6 +25,9 @@ from gateway.bridged_env import YAML_ENV_LOCK as _YAML_ENV_LOCK
 
 logger = logging.getLogger(__name__)
 
+# These adapters accept local/control-plane traffic but do not deliver messages to a human chat.
+NON_MESSAGING_PLATFORMS = frozenset({"local", "api_server", "webhook", "msgraph_webhook"})
+
 # How far a signed webhook/callback timestamp may drift from now (either way) before the request is
 # treated as a replay. Providers retry within seconds; per-message dedup caches expire long before
 # a captured request stops verifying, so the signature alone never bounds replay.
