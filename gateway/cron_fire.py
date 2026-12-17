@@ -91,7 +91,7 @@ def _wait_for_scheduler(runner: Any, received_at: float) -> Any:
     budget; None when it did not (or a drain began). Bootstrap publishes it just after ``_running``."""
     deadline = received_at + FIRE_STARTUP_WAIT_SECONDS
     while True:
-        if not getattr(runner, "_cron_started", True):
+        if getattr(runner, "_cron_held", False) or not getattr(runner, "_cron_started", True):
             return None
         verdict = startup_verdict(runner)
         provider = getattr(runner, "_cron_provider", None)

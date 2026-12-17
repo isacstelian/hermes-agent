@@ -160,11 +160,77 @@ async def test_gateway_that_finishes_starting_into_a_drain_is_refused(adapter, p
 
 @pytest.mark.asyncio
 async def test_started_gateway_is_accepted_immediately(adapter, provider):
-    runner = SimpleNamespace(_draining=False, _external_drain_active=False, _running=True, adapters={"relay": object()})
+    runner = SimpleNamespace(
+        _draining=False, _external_drain_active=False, _running=True,
+        _cron_held=False, _cron_started=True, adapters={"relay": object()},
+    )
 
     resp = await _post_fire(adapter, runner)
 
     assert resp.status == 202
+
+
+@pytest.mark.asyncio
+async def test_real_start_fire_during_cron_hold_is_retryable_and_never_claimed(adapter, monkeypatch, tmp_path):
+    """The real start window keeps the fire closed after ``_running`` until cron hold setup finishes."""
+    from gateway.config import Platform
+    from gateway import run as gateway_run
+    from cron import scheduler_thread
+    from tests.gateway.test_startup_failed_platform_reports_degraded import _RetryableStartupAdapter, _runner
+    from tests.gateway.test_cron_held_without_adapter import _CapturedTicker
+
+    class _StartableSpy(_SpyProvider):
+        name = "spy"
+
+        def start(self, *_args, **_kwargs):
+            return None
+
+    provider = _StartableSpy()
+    monkeypatch.setattr("cron.scheduler_provider.resolve_cron_scheduler", lambda: provider)
+    monkeypatch.setattr(
+        "plugins.cron_providers.chronos.verify.get_fire_verifier",
+        lambda: (lambda **_kw: {"purpose": "cron_fire"}),
+    )
+    _CapturedTicker.starts = []
+    _CapturedTicker.on_start = None
+    monkeypatch.setattr(scheduler_thread, "SupervisedTickerThread", _CapturedTicker)
+    monkeypatch.setattr(gateway_run, "_cron_tick_profile_homes", lambda _cfg: [])
+    monkeypatch.setattr(gateway_run, "_start_gateway_housekeeping", lambda *_args, **_kwargs: None)
+    runner = _runner(
+        monkeypatch, tmp_path, {Platform.TELEGRAM: PlatformConfig(enabled=True, token="***")},
+        lambda _platform, _config: _RetryableStartupAdapter(),
+    )
+    api = adapter
+    seen = {}
+    real_finish = runner._start_finish_wiring
+
+    async def finish_with_fire(connected_count):
+        seen["running"] = runner._running
+        seen["cron_held"] = runner._cron_held
+        seen["has_cron_started_attr"] = hasattr(runner, "_cron_started")
+        resp = await _post_fire(api, runner)
+        seen["status"] = resp.status
+        return await real_finish(connected_count)
+
+    monkeypatch.setattr(runner, "_start_finish_wiring", finish_with_fire)
+    cron_stop = None
+    try:
+        assert await runner.start() is True
+        seen["claimed_before_bootstrap"] = list(provider.claimed)
+        cron_stop, *_rest = gateway_run._start_gateway_start_cron_and_housekeeping(runner)
+        assert seen == {
+            "running": True,
+            "cron_held": True,
+            "has_cron_started_attr": False,
+            "status": 503,
+            "claimed_before_bootstrap": [],
+        }
+        assert runner._cron_started is False
+        assert provider.claimed == []
+    finally:
+        if cron_stop is not None:
+            cron_stop.set()
+        await runner.stop()
 
 
 @pytest.mark.asyncio

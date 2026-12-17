@@ -73,7 +73,9 @@ async def live_adapters_once_started(
             from gateway.run import _gateway_runner_ref
             runner = _gateway_runner_ref()
     refusal = await refuse_until_started(runner, job_id, received_at=received_at)
-    if refusal is None and runner is not None and not getattr(runner, "_cron_started", True):
+    if refusal is None and runner is not None and (
+        getattr(runner, "_cron_held", False) or not getattr(runner, "_cron_started", True)
+    ):
         refusal = web.json_response(
             {"error": "gateway unreachable; retry", "job_id": job_id},
             status=503, headers={"Retry-After": "60"})
