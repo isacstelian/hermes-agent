@@ -4086,15 +4086,6 @@ def _housekeeping_paste_sweep() -> None:
         logger.info("Paste sweep: deleted %d expired paste(s), %d pending", deleted, remaining)
 
 
-def _housekeeping_misfire_catch_up(cron_provider, adapters, loop) -> None:
-    """External cron providers only: fire jobs whose time passed with no external fire delivered (dead
-    loopback hop). No-op for the built-in ticker; enforces misfire_grace_minutes; CAS claim de-dupes."""
-    from cron.scheduler_provider import fire_overdue_jobs
-    caught_up = fire_overdue_jobs(cron_provider, adapters=adapters, loop=loop)
-    if caught_up:
-        logger.info("Misfire catch-up: fired %d overdue job(s)", caught_up)
-
-
 def _housekeeping_curator(idle_fence=None) -> None:
     """The idle poll: the curator (gated by curator.interval_hours), then plugin idle tasks (their own intervals)."""
     from hermes_cli.plugins_idle_tasks import run_idle_jobs
@@ -4259,6 +4250,7 @@ def _start_gateway_housekeeping(
     # Low disk + auto-prune undecided: ask on the home channel (two syscalls; snoozed per post).
     chores.append((1, "Auto-prune low-disk prompt", lambda: maybe_post_auto_prune_prompt(runner, loop)))
     if cron_provider is not None:
+        from gateway.run_bootstrap import _housekeeping_misfire_catch_up
         chores.append((5, "Misfire catch-up sweep", lambda: (
             _housekeeping_misfire_catch_up(cron_provider, adapters, loop)
             if getattr(runner, "_cron_started", True) else None)))
