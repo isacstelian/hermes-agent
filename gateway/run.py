@@ -1842,9 +1842,13 @@ def _spoken_text_for_tts_contract(text: Any) -> str:
     if not isinstance(text, str):
         return ""
     try:
+        from gateway.platforms.base import _strip_media_directives
         from tools.tts_text_normalize import prepare_spoken_text
 
-        return prepare_spoken_text(text, max_chars=None)
+        return prepare_spoken_text(
+            _strip_media_directives(text),
+            max_chars=None,
+        )
     except Exception:
         return " ".join(text.split())
 
