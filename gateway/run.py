@@ -1747,6 +1747,7 @@ def _collect_auto_append_media_tags(
     messages: List[Dict[str, Any]],
     history_offset: int = 0,
     history_media_paths: Optional[set] = None,
+    expected_response: Optional[str] = None,
 ) -> tuple[List[str], bool]:
     """Collect real media tags from current-turn producer-tool results only.
 
@@ -1759,6 +1760,8 @@ def _collect_auto_append_media_tags(
     2. Current-turn isolation: only messages produced this turn are scanned, so a
        tool result from an earlier turn (still present in the full message list)
        cannot leak onto a later text-only reply (#34608).
+    3. TTS contract: when the final response is known, only a TTS call that
+       used that response's spoken text is eligible for auto-append.
 
     Mid-run context compression can rewrite/shrink the message list below the
     original history length. When that happens the slice boundary is no longer
@@ -1791,10 +1794,20 @@ def _collect_auto_append_media_tags(
         if msg.get("role") not in ("tool", "function"):
             continue
         call_id = str(msg.get("tool_call_id") or msg.get("call_id") or "")
-        if tool_name_by_call_id.get(call_id) not in _AUTO_APPEND_MEDIA_TOOL_NAMES:
+        tool_name = tool_name_by_call_id.get(call_id)
+        if tool_name not in _AUTO_APPEND_MEDIA_TOOL_NAMES:
+            continue
+        if (
+            expected_response
+            and tool_name in {"text_to_speech", "text_to_speech_tool"}
+            and _tts_tool_matches_response(new_messages, call_id, expected_response) is False
+        ):
+            logger.warning(
+                "Skipping TTS media from a tool call whose text does not match "
+                "the final response"
+            )
             continue
         content = str(msg.get("content") or "")
-        tool_name = tool_name_by_call_id.get(call_id)
         # JSON-payload tools (image_generate) return a local-file path in a
         # known field rather than a MEDIA: tag. Extract it so delivery is
         # deterministic even when the model omits the path from its reply.
@@ -1822,6 +1835,99 @@ def _collect_auto_append_media_tags(
             has_voice_directive = True
 
     return media_tags, has_voice_directive
+
+
+def _spoken_text_for_tts_contract(text: Any) -> str:
+    """Return the provider-bound form used when comparing a TTS tool call."""
+    if not isinstance(text, str):
+        return ""
+    try:
+        from tools.tts_text_normalize import prepare_spoken_text
+
+        return prepare_spoken_text(text, max_chars=None)
+    except Exception:
+        return " ".join(text.split())
+
+
+def _tts_tool_matches_response(
+    messages: List[Dict[str, Any]], call_id: str, response: str
+) -> Optional[bool]:
+    """Return whether the TTS call synthesized the reply being delivered."""
+    for msg in messages:
+        if msg.get("role") != "assistant":
+            continue
+        for call in msg.get("tool_calls") or []:
+            current_id = str(call.get("id") or call.get("call_id") or "")
+            if current_id != call_id:
+                continue
+            function = call.get("function") or {}
+            arguments = function.get("arguments", call.get("arguments"))
+            if isinstance(arguments, str):
+                try:
+                    arguments = json.loads(arguments)
+                except (TypeError, ValueError):
+                    return None
+            if not isinstance(arguments, dict):
+                return None
+            return (
+                _spoken_text_for_tts_contract(arguments.get("text"))
+                == _spoken_text_for_tts_contract(response)
+                if isinstance(arguments.get("text"), str)
+                else None
+            )
+    return None
+
+
+def _tts_turn_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Return the messages belonging to the current user turn."""
+    last_user_idx = None
+    for index in range(len(messages) - 1, -1, -1):
+        if messages[index].get("role") == "user":
+            last_user_idx = index
+            break
+    return messages[last_user_idx:] if last_user_idx is not None else messages
+
+
+def _strip_mismatched_tts_media(
+    response: str, messages: List[Dict[str, Any]]
+) -> str:
+    """Remove audio tags produced from a TTS script other than the final reply."""
+    turn_messages = _tts_turn_messages(messages)
+    mismatched_ids = {
+        str(call.get("id") or call.get("call_id") or "")
+        for msg in turn_messages
+        if msg.get("role") == "assistant"
+        for call in msg.get("tool_calls") or []
+        if (call.get("function") or {}).get("name")
+        in {"text_to_speech", "text_to_speech_tool"}
+        and _tts_tool_matches_response(
+            turn_messages,
+            str(call.get("id") or call.get("call_id") or ""),
+            response,
+        ) is False
+    }
+    if not mismatched_ids:
+        return response
+
+    stale_paths = set()
+    for msg in turn_messages:
+        if msg.get("role") not in {"tool", "function"}:
+            continue
+        call_id = str(msg.get("tool_call_id") or msg.get("call_id") or "")
+        if call_id not in mismatched_ids:
+            continue
+        content = str(msg.get("content") or "")
+        stale_paths.update(match.group(1).strip().rstrip('",}') for match in _TOOL_MEDIA_RE.finditer(content))
+
+    cleaned = response
+    for path in stale_paths:
+        cleaned = re.sub(
+            rf"(?m)^\s*\[\[audio_as_voice\]\]\s*\n?\s*MEDIA:{re.escape(path)}\s*",
+            "",
+            cleaned,
+        )
+        cleaned = cleaned.replace(f"MEDIA:{path}", "")
+    return cleaned.strip()
 
 
 def _collect_history_media_paths(agent_history: List[Dict[str, Any]]) -> set:
@@ -6412,6 +6518,7 @@ class TurnRunner:
                 result.get("messages", []),
                 history_offset=len(agent_history),
                 history_media_paths=_history_media_paths,
+                expected_response=final_response,
             )
 
             if media_tags:
@@ -19838,6 +19945,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     "rephrase your question."
                 )
             agent_messages = agent_result.get("messages", [])
+            response = _strip_mismatched_tts_media(response, agent_messages)
             _response_time = time.time() - _msg_start_time
             _api_calls = agent_result.get("api_calls", 0)
             _resp_len = len(response)
@@ -21625,7 +21733,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         Returns False when:
         - voice_mode is off for this chat
         - response is empty or an error
-        - agent already called text_to_speech tool (dedup)
+        - agent already called text_to_speech with the final reply text (dedup)
         - voice input and base adapter auto-TTS already handled it (skip_double)
           UNLESS streaming already consumed the response (already_sent=True),
           in which case the base adapter won't have text for auto-TTS so the
@@ -21663,20 +21771,22 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             return False
 
         # Dedup: agent already called TTS tool in THIS turn only
-        last_user_idx = None
-        for i, msg in enumerate(reversed(agent_messages)):
-            if msg.get("role") == "user":
-                last_user_idx = len(agent_messages) - 1 - i; break
-        turn_messages = agent_messages[last_user_idx:] if last_user_idx is not None else agent_messages
-        has_agent_tts = any(
+        turn_messages = _tts_turn_messages(agent_messages)
+        has_matching_agent_tts = any(
             msg.get("role") == "assistant"
             and any(
-                (tc.get("function") or {}).get("name") == "text_to_speech"
+                (tc.get("function") or {}).get("name")
+                in {"text_to_speech", "text_to_speech_tool"}
+                and _tts_tool_matches_response(
+                    turn_messages,
+                    str(tc.get("id") or tc.get("call_id") or ""),
+                    response,
+                ) is not False
                 for tc in (msg.get("tool_calls") or [])
             )
             for msg in turn_messages
         )
-        if has_agent_tts:
+        if has_matching_agent_tts:
             return False
 
         # Dedup: base adapter auto-TTS already handles voice input
@@ -21699,8 +21809,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         actual_paths: List[str] = []
         try:
             from tools.tts_tool import text_to_speech_tool, _strip_markdown_for_tts
+            from gateway.platforms.base import _strip_media_directives
 
-            tts_text = _strip_markdown_for_tts(text)
+            tts_text = _strip_markdown_for_tts(_strip_media_directives(text))
             if not tts_text:
                 return
 
