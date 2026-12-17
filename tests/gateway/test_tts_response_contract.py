@@ -111,6 +111,35 @@ def test_matching_tts_media_is_still_auto_appended():
     assert voice is True
 
 
+def test_auto_appended_real_tts_media_survives_contract_and_voice_dedup():
+    response = "Răspunsul final pentru această tură."
+    media_path = "/tmp/raspuns-final.ogg"
+    messages = [
+        _tts_call(response),
+        {
+            "role": "tool",
+            "tool_call_id": "tts-1",
+            "content": json.dumps({
+                "success": True,
+                "media_tag": f"[[audio_as_voice]]\nMEDIA:{media_path}",
+            }),
+        },
+    ]
+
+    tags, voice = _collect_auto_append_media_tags(
+        messages,
+        expected_response=response,
+    )
+    assert tags == [f"MEDIA:{media_path}"]
+    assert voice is True
+
+    auto_appended = response + "\n[[audio_as_voice]]\n" + tags[0]
+    cleaned = _strip_mismatched_tts_media(auto_appended, messages)
+
+    assert cleaned == auto_appended
+    assert _runner()._should_send_voice_reply(_event(), cleaned, messages) is False
+
+
 def test_mismatched_tts_media_is_removed_from_the_visible_reply():
     messages = [
         _tts_call("Răspunsul anterior pentru această tură."),
