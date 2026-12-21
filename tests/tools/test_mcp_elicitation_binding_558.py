@@ -33,7 +33,7 @@ pytest.importorskip("mcp.types")
 from tools import mcp_tool  # noqa: E402
 
 
-SESSION = "agent:main:telegram:group:-1004331047644:62"
+SESSION = "agent:main:telegram:group:-1000000000001:62"
 
 
 def _text(text: str):
@@ -136,7 +136,7 @@ def _start_turn(tool_timeout: float, to: str = "client@example.test"):
     box: dict = {}
 
     def run():
-        tokens = set_session_vars(platform="telegram", chat_id="-1004331047644")
+        tokens = set_session_vars(platform="telegram", chat_id="-1000000000001")
         sk_token = set_current_session_key(SESSION)
         register_gateway_notify(SESSION, lambda data: prompts.append(dict(data)))
         started = time.monotonic()

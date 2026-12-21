@@ -70,7 +70,7 @@ gateway:
     session_plural:        "✅ Orduithe ceadaithe (patrún ceadaithe don seisiún seo) ({count} ordú). Tá an gníomhaire ag atosú..."
     always_singular:       "✅ Ordú ceadaithe (patrún ceadaithe go buan). Tá an gníomhaire ag atosú..."
     always_plural:         "✅ Orduithe ceadaithe (patrún ceadaithe go buan) ({count} ordú). Tá an gníomhaire ag atosú..."
-    ambiguous_plaintext:   "⚠️ Tá {count} cheadú ag fanacht, mar sin ní féidir le freagra simplí a rá cé acu atá i gceist agat. Níor ceadaíodh aon rud. Brúigh an cnaipe faoin iarratas atá uait, nó seol /approve chun an ceann is sine a cheadú."
+    ambiguous_plaintext:   "⚠️ Tá {count} cheadú ag fanacht, mar sin ní féidir le freagra simplí a rá cé acu atá i gceist agat. Níor ceadaíodh aon rud. Brúigh an cnaipe faoin iarratas atá uait."
 
   background:
     usage:                 "Úsáid: /background <leid>\nSampla: /background Déan achoimre ar phríomhscéalta HN inniu\n\nRitheann an leid i seisiún ar leith. Is féidir leat leanúint leis an gcomhrá — taispeánfar an toradh anseo nuair a bheidh sé críochnaithe."

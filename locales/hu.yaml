@@ -66,7 +66,7 @@ gateway:
     session_plural:        "✅ Parancsok jóváhagyva (minta jóváhagyva ehhez a munkamenethez) ({count} parancs). Az ügynök folytatja..."
     always_singular:       "✅ Parancs jóváhagyva (minta véglegesen jóváhagyva). Az ügynök folytatja..."
     always_plural:         "✅ Parancsok jóváhagyva (minta véglegesen jóváhagyva) ({count} parancs). Az ügynök folytatja..."
-    ambiguous_plaintext:   "⚠️ {count} jóváhagyás vár, ezért egy egyszerű válaszból nem derül ki, melyikre gondolsz. Semmi sem lett jóváhagyva. Koppints a kívánt kérés alatti gombra, vagy küldd el a /approve parancsot a legrégebbi jóváhagyásához."
+    ambiguous_plaintext:   "⚠️ {count} jóváhagyás vár, ezért egy egyszerű válaszból nem derül ki, melyikre gondolsz. Semmi sem lett jóváhagyva. Koppints a kívánt kérés alatti gombra."
 
   background:
     usage:                 "Használat: /background <prompt>\nPélda: /background Foglald össze a mai legjobb HN sztorikat\n\nKülön munkamenetben futtatja a promptot. Folytathatod a beszélgetést — az eredmény itt jelenik meg, amint elkészül."

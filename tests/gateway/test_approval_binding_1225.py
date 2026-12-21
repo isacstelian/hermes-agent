@@ -61,7 +61,7 @@ from gateway.platforms.base import (  # noqa: E402
 def _source() -> SessionSource:
     return SessionSource(
         platform=Platform.TELEGRAM,
-        chat_id="-1004331047644",
+        chat_id="-1000000000001",
         chat_type="group",
         user_id="u-dragos",
         user_name="Dragos",
@@ -244,6 +244,38 @@ def test_plaintext_confirm_with_two_waiting_requests_resolves_none():
     assert any("2" in t for t in _sent_texts(adapter))
 
 
+def test_empty_approve_and_deny_are_ambiguous_with_two_waiting_requests():
+    """Explicit empty commands follow the same no-FIFO rule as plain text."""
+    from gateway.run import GatewayRunner
+
+    runner, _adapter = _runner("interrupt")
+    sk = build_session_key(_source())
+    first = _pending(sk, "first")
+    second = _pending(sk, "second")
+
+    approve_event = _event("/approve")
+    deny_event = _event("/deny")
+    approve_event.get_command_args = lambda: ""
+    deny_event.get_command_args = lambda: ""
+
+    assert asyncio.run(runner._handle_approve_command(approve_event))
+    assert asyncio.run(runner._handle_deny_command(deny_event))
+    assert not first.event.is_set()
+    assert not second.event.is_set()
+
+
+def test_da_does_not_approve_a_shell_request():
+    """Romanian send-consent words are scoped to elicitation approvals."""
+    runner, _adapter = _runner("interrupt")
+    sk = build_session_key(_source())
+    pending = _pending(sk, "rm -rf /tmp/example")
+    pending.data["pattern_key"] = "dangerous_command"
+
+    asyncio.run(runner._handle_active_session_busy_message(_event("Da"), sk))
+
+    assert not pending.event.is_set()
+
+
 # ---------------------------------------------------------------------------
 # The Telegram button resolves the request it was sent for
 # ---------------------------------------------------------------------------
@@ -265,7 +297,7 @@ def _tap(adapter, callback_data: str):
     query = AsyncMock()
     query.data = callback_data
     query.message = MagicMock()
-    query.message.chat_id = -1004331047644
+    query.message.chat_id = -1000000000001
     query.from_user = MagicMock()
     query.from_user.first_name = "Dragos"
     query.from_user.id = "u-dragos"
@@ -302,7 +334,7 @@ def test_button_resolves_the_request_it_was_sent_for(monkeypatch):
 
     for entry in (older, newer):
         kwargs = dict(
-            chat_id="-1004331047644",
+            chat_id="-1000000000001",
             command=entry.data["command"],
             session_key=sk,
             description="Approval requested by MCP server 'magic'.",
@@ -337,7 +369,7 @@ def _start_send_turn(sk: str, recipient: str, outbox: list[str], prompts: list[d
     outcome: dict = {}
 
     def run():
-        tokens = set_session_vars(platform="telegram", chat_id="-1004331047644")
+        tokens = set_session_vars(platform="telegram", chat_id="-1000000000001")
         sk_token = set_current_session_key(sk)
         register_gateway_notify(sk, lambda data: prompts.append(dict(data)))
         try:
@@ -399,7 +431,7 @@ def test_two_turns_one_session_confirm_sends_once_from_the_turn_that_asked(monke
     sent = _buttons_sent(tg, monkeypatch)
     for data in prompts:
         kwargs = dict(
-            chat_id="-1004331047644",
+            chat_id="-1000000000001",
             command=data["command"],
             session_key=sk,
             description=data.get("description", ""),

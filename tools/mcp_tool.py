@@ -1918,7 +1918,7 @@ def _format_elicitation_schema_summary(schema: dict, server_name: str) -> str:
 
 _APPROVAL_OUTCOME_MESSAGES = {
     "expired": (
-        "Approval expired: the user did not answer within {seconds}s. The "
+        "Approval expired: no time remained for approval. The "
         "server was answered 'no', so the action that needed approval was NOT "
         "executed (nothing was sent or changed). Ask the user again before "
         "retrying."
@@ -2018,7 +2018,7 @@ class _CallApprovals:
             "status": status,
             "request_id": request_id,
             "action_executed": False,
-            "message": template.format(seconds=int(round(waited))),
+            "message": template.format(seconds=max(1, int(round(waited)))),
         }
 
 

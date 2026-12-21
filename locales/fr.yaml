@@ -66,7 +66,7 @@ gateway:
     session_plural:        "✅ Commandes approuvées (modèle approuvé pour cette session) ({count} commandes). L'agent reprend..."
     always_singular:       "✅ Commande approuvée (modèle approuvé de manière permanente). L'agent reprend..."
     always_plural:         "✅ Commandes approuvées (modèle approuvé de manière permanente) ({count} commandes). L'agent reprend..."
-    ambiguous_plaintext:   "⚠️ {count} approbations sont en attente : une simple réponse ne permet pas de savoir laquelle vous visez. Rien n'a été approuvé. Appuyez sur le bouton sous la demande voulue, ou envoyez /approve pour approuver la plus ancienne."
+    ambiguous_plaintext:   "⚠️ {count} approbations sont en attente : une simple réponse ne permet pas de savoir laquelle vous visez. Rien n'a été approuvé. Appuyez sur le bouton sous la demande voulue."
 
   background:
     usage:                 "Usage : /background <prompt>\nExemple : /background Résume les meilleures histoires HN d'aujourd'hui\n\nExécute le prompt dans une session séparée. Vous pouvez continuer à discuter — le résultat apparaîtra ici une fois terminé."

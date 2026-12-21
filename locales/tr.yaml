@@ -66,7 +66,7 @@ gateway:
     session_plural:        "✅ Komutlar onaylandı (desen bu oturum için onaylandı) ({count} komut). Ajan devam ediyor..."
     always_singular:       "✅ Komut onaylandı (desen kalıcı olarak onaylandı). Ajan devam ediyor..."
     always_plural:         "✅ Komutlar onaylandı (desen kalıcı olarak onaylandı) ({count} komut). Ajan devam ediyor..."
-    ambiguous_plaintext:   "⚠️ {count} onay bekliyor; düz bir yanıt hangisini kastettiğinizi belirtemez. Hiçbir şey onaylanmadı. İstediğiniz isteğin altındaki düğmeye dokunun veya en eskisini onaylamak için /approve gönderin."
+    ambiguous_plaintext:   "⚠️ {count} onay bekliyor; düz bir yanıt hangisini kastettiğinizi belirtemez. Hiçbir şey onaylanmadı. İstediğiniz isteğin altındaki düğmeye dokunun."
 
   background:
     usage:                 "Kullanım: /background <prompt>\nÖrnek: /background Bugünün öne çıkan HN haberlerini özetle\n\nİstemi ayrı bir oturumda çalıştırır. Sohbete devam edebilirsin — sonuç tamamlandığında burada görünecek."

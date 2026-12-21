@@ -7145,7 +7145,9 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
                     return
 
                 session_key = self._approval_state.pop(approval_id, None)
-                request_id = self._approval_request_ids.pop(approval_id, None)
+                request_id = getattr(self, "_approval_request_ids", {}).pop(
+                    approval_id, None
+                )
                 if not session_key:
                     await query.answer(text="This approval has already been resolved.")
                     return

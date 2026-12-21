@@ -745,6 +745,13 @@ _BARE_APPROVE_WORDS = frozenset({
     "da", "confirma", "confirmă", "confirmat", "trimite", "aprob",
 })
 _BARE_DENY_WORDS = frozenset({"deny", "no", "reject", "cancel", "n", "👎"})
+_BARE_COMMAND_APPROVE_WORDS = frozenset({
+    "approve", "yes", "ok", "okay", "confirm", "y", "👍",
+})
+_BARE_SEND_APPROVE_WORDS = frozenset({
+    "da", "confirma", "confirmă", "confirmat", "trimite", "aprob",
+})
+_BARE_SEND_DENY_WORDS = frozenset({"nu", "anulează", "anuleaza"})
 
 
 def _bare_reply_word(text: "str | None") -> str:
@@ -10004,9 +10011,18 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 _raw_text = _bare_reply_word(event.text)
                 _approval_handler = None
                 _normalized_args = ""
-                if _raw_text in _BARE_APPROVE_WORDS:
+                _waiting_entries = list_gateway_approvals(session_key)
+                _send_only = bool(_waiting_entries) and all(
+                    entry.get("pattern_key") == "mcp_elicitation"
+                    for entry in _waiting_entries
+                )
+                if _raw_text in _BARE_COMMAND_APPROVE_WORDS or (
+                    _raw_text in _BARE_SEND_APPROVE_WORDS and _send_only
+                ):
                     _approval_handler = self._handle_approve_command
-                elif _raw_text in _BARE_DENY_WORDS:
+                elif _raw_text in _BARE_DENY_WORDS or (
+                    _raw_text in _BARE_SEND_DENY_WORDS and len(_waiting_entries) == 1
+                ):
                     _approval_handler = self._handle_deny_command
                 elif _raw_text in {"always", "approve always", "always approve"}:
                     _approval_handler = self._handle_approve_command
@@ -10015,7 +10031,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     _approval_handler = self._handle_approve_command
                     _normalized_args = "session"
                 _approve_kwargs: Dict[str, Any] = {}
-                if _approval_handler == self._handle_approve_command:
+                if _approval_handler in (self._handle_approve_command, self._handle_deny_command):
                     # A plain-text yes names no request. It approves the one
                     # request waiting here, by its id, and nothing when two
                     # wait — the oldest may belong to another turn (#1225).
@@ -10040,7 +10056,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                 metadata=self._thread_metadata_for_source(event.source, _anchor),
                             )
                         return True
-                    if _waiting and _waiting[0]:
+                    if _waiting and _waiting[0] and _approval_handler == self._handle_approve_command:
                         _approve_kwargs["request_id"] = _waiting[0]
                 if _approval_handler is not None:
                     # Synthesize the canonical "/approve [args]" / "/deny"
