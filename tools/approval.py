@@ -14,6 +14,7 @@ import fnmatch
 import functools
 import hashlib
 import logging
+import math
 import os
 import re
 import shlex
@@ -4008,7 +4009,8 @@ def _transport_denied_result(
 
 
 def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict,
-                            *, surface: str = "gateway") -> dict:
+                            *, surface: str = "gateway",
+                            timeout_seconds: float | None = None) -> dict:
     """Enqueue *approval_data*, notify the user, and block the calling agent
     thread until the request is resolved or the gateway approval timeout
     elapses — firing pre/post approval hooks and cleaning up the queue entry.
@@ -4016,6 +4018,10 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict,
     Shared by the terminal command guard (``check_all_command_guards``) and
     the execute_code guard (``check_execute_code_guard``) so the fiddly
     heartbeat-polling wait loop lives in one place.
+
+    *timeout_seconds* can only shorten the configured approval timeout. MCP
+    elicitations pass it so the approval ends before the tool call that is
+    waiting on it does (#558).
 
     Returns ``{"resolved": bool, "choice": str|None}`` on completion, or
     ``{"resolved": False, "choice": None, "notify_failed": True}`` if the
@@ -4075,6 +4081,8 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict,
     # watchdog kills the agent while the user is still responding. Mirrors
     # _wait_for_process() cadence.
     timeout = _get_approval_timeout()
+    if timeout_seconds is not None:
+        timeout = min(timeout, max(0.0, float(timeout_seconds)))
 
     try:
         from tools.environments.base import touch_activity_if_due
@@ -5104,8 +5112,9 @@ def request_elicitation_consent(
     message: str,
     description: str,
     *,
-    timeout_seconds: int | None = None,
+    timeout_seconds: float | None = None,
     surface: str = "mcp-elicitation",
+    request_id: str | None = None,
 ) -> str:
     """Route an MCP elicitation request to whichever approval surface owns
     the active session and return a normalized result.
@@ -5114,6 +5123,11 @@ def request_elicitation_consent(
     ``_await_gateway_decision`` so the notify_cb posts a message and the
     agent thread blocks until the user responds via the platform UI.
     CLI/TUI sessions go through ``prompt_dangerous_approval``.
+
+    *request_id* names the gateway approval entry, so the caller can
+    withdraw exactly this request (``resolve_gateway_approval(...,
+    request_id=...)``) and buttons can resolve exactly this request.
+    *timeout_seconds* bounds the wait on every surface.
 
     Always fails closed: missing notify_cb in a gateway session, timeouts,
     and exceptions all map to ``"decline"`` so a server treats them as
@@ -5144,9 +5158,12 @@ def request_elicitation_consent(
             "pattern_key": "mcp_elicitation",
             "pattern_keys": ["mcp_elicitation"],
         }
+        if request_id:
+            approval_data["request_id"] = request_id
         try:
             decision = _await_gateway_decision(
                 session_key, notify_cb, approval_data, surface=surface,
+                timeout_seconds=timeout_seconds,
             )
         except Exception as exc:
             logger.error(
@@ -5169,7 +5186,10 @@ def request_elicitation_consent(
         choice = prompt_dangerous_approval(
             message,
             description,
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=(
+                None if timeout_seconds is None
+                else max(1, int(math.ceil(timeout_seconds)))
+            ),
             allow_permanent=False,
         )
     except Exception as exc:

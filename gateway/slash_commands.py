@@ -5639,7 +5639,9 @@ class GatewaySlashCommandsMixin:
         lines.append("Invoke a bundle with `/<slug>` to load all its skills.")
         return "\n".join(lines)
 
-    async def _handle_approve_command(self, event: MessageEvent) -> Optional[str]:
+    async def _handle_approve_command(
+        self, event: MessageEvent, *, request_id: Optional[str] = None,
+    ) -> Optional[str]:
         """Handle /approve command — unblock waiting agent thread(s).
 
         The agent thread(s) are blocked inside tools/approval.py waiting for
@@ -5658,6 +5660,8 @@ class GatewaySlashCommandsMixin:
             /approve all session  — approve all + remember for session
             /approve always       — approve oldest + remember permanently
             /approve all always   — approve all + remember permanently
+
+        *request_id* (plain-text replies only) approves exactly that request.
         """
         source = event.source
         session_key = self._session_key_for_source(source)
@@ -5684,7 +5688,10 @@ class GatewaySlashCommandsMixin:
         else:
             choice = "once"
 
-        count = resolve_gateway_approval(session_key, choice, resolve_all=resolve_all)
+        if request_id:
+            count = resolve_gateway_approval(session_key, choice, request_id=request_id)
+        else:
+            count = resolve_gateway_approval(session_key, choice, resolve_all=resolve_all)
         if not count:
             return t("gateway.approve.no_pending")
 

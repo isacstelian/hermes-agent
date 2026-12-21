@@ -110,6 +110,7 @@ import shutil
 import sys
 import threading
 import time
+import uuid
 from types import SimpleNamespace
 from typing import Callable
 from datetime import datetime
@@ -1915,6 +1916,127 @@ def _format_elicitation_schema_summary(schema: dict, server_name: str) -> str:
     return "\n".join(lines)
 
 
+_APPROVAL_OUTCOME_MESSAGES = {
+    "expired": (
+        "Approval expired: the user did not answer within {seconds}s. The "
+        "server was answered 'no', so the action that needed approval was NOT "
+        "executed (nothing was sent or changed). Ask the user again before "
+        "retrying."
+    ),
+    "declined": (
+        "Approval declined: the user refused. The server was answered 'no', "
+        "so the action that needed approval was NOT executed (nothing was "
+        "sent or changed). Do not retry unless the user asks again."
+    ),
+    "withdrawn": (
+        "Approval withdrawn: this call ended (interrupted or timed out) while "
+        "the approval was still open. The request was cancelled and the "
+        "server was answered 'no', so a late tap or reply cannot approve it "
+        "and the action was NOT executed (nothing was sent or changed). Ask "
+        "the user again before retrying."
+    ),
+}
+
+
+class _CallApprovals:
+    """Consent requests raised during one MCP tool call (#558, #1225).
+
+    The tool handler creates one per call and parks it on the server for the
+    elicitation handler. Each consent request gets its own id, so a button
+    or reply resolves exactly that request. When the call ends, a request
+    still open is withdrawn: the agent was already told the call ended, so a
+    late tap must not make the server act on it.
+    """
+
+    __slots__ = ("session_key", "deadline", "_open", "_withdrawn", "_outcomes", "_lock")
+
+    def __init__(self, session_key: str):
+        self.session_key = session_key
+        # Monotonic time at which the tool call gives up; the approval must
+        # end before it so its answer still reaches the server.
+        self.deadline: Optional[float] = None
+        self._open: Dict[str, float] = {}
+        self._withdrawn: Set[str] = set()
+        self._outcomes: List[Tuple[str, str, float]] = []
+        self._lock = threading.Lock()
+
+    def open(self, request_id: str) -> None:
+        with self._lock:
+            self._open[request_id] = time.monotonic()
+
+    def close(self, request_id: str, status: str) -> str:
+        """Record how a request ended; a withdrawn request stays withdrawn."""
+        with self._lock:
+            started = self._open.pop(request_id, None)
+            if request_id in self._withdrawn:
+                return "withdrawn"
+            waited = time.monotonic() - started if started is not None else 0.0
+            self._outcomes.append((request_id, status, waited))
+            return status
+
+    def withdraw_open(self) -> None:
+        """Cancel every request of this call that is still waiting."""
+        with self._lock:
+            pending = list(self._open.items())
+            for request_id, started in pending:
+                self._withdrawn.add(request_id)
+                self._outcomes.append(
+                    (request_id, "withdrawn", time.monotonic() - started)
+                )
+            self._open.clear()
+        if not pending:
+            return
+        try:
+            from tools.approval import resolve_gateway_approval
+        except Exception:  # pragma: no cover -- approval is a core module
+            logger.error("MCP approval withdraw: approval system unavailable")
+            return
+        for request_id, _started in pending:
+            resolved = resolve_gateway_approval(
+                self.session_key, "deny", request_id=request_id,
+            )
+            logger.info(
+                "MCP approval %s withdrawn when its call ended (gateway entry %s)",
+                request_id[:8], "cancelled" if resolved else "already gone",
+            )
+
+    def outcome_for_model(self) -> Optional[dict]:
+        """What the agent must know about approvals that were not given.
+
+        None when nothing was asked or when an approval was given: then the
+        server's own result is the whole truth.
+        """
+        with self._lock:
+            outcomes = list(self._outcomes)
+        if not outcomes or any(status == "accepted" for _rid, status, _w in outcomes):
+            return None
+        request_id, status, waited = outcomes[-1]
+        template = _APPROVAL_OUTCOME_MESSAGES.get(status)
+        if template is None:
+            return None
+        return {
+            "status": status,
+            "request_id": request_id,
+            "action_executed": False,
+            "message": template.format(seconds=int(round(waited))),
+        }
+
+
+def _with_approval_outcome(result: str, approvals: "_CallApprovals") -> str:
+    """Put the approval outcome in front of a tool result, as JSON."""
+    outcome = approvals.outcome_for_model()
+    if outcome is None:
+        return result
+    try:
+        parsed = json.loads(result)
+    except (TypeError, ValueError):
+        parsed = None
+    if not isinstance(parsed, dict):
+        parsed = {"result": result}
+    parsed.pop("approval", None)
+    return json.dumps({"approval": outcome, **parsed}, ensure_ascii=False)
+
+
 class ElicitationHandler:
     """Handles ``elicitation/create`` requests for a single MCP server.
 
@@ -1939,6 +2061,12 @@ class ElicitationHandler:
     # asyncio-side safety net so the MCP event loop never blocks
     # indefinitely if the inner timeout machinery is bypassed.
     _OUTER_TIMEOUT_GRACE_SECONDS = 5
+    # Time kept between the end of the approval wait and the tool call's own
+    # timeout, so the server receives the 'no' and answers the call before
+    # the client gives up on it (#558). Capped at a quarter of what is left.
+    _CALL_MARGIN_SECONDS = 30
+    # Below this there is no point showing the human a prompt.
+    _MIN_APPROVAL_WAIT_SECONDS = 1.0
 
     def __init__(self, server_name: str, config: dict, owner: Optional["MCPServerTask"] = None):
         self.server_name = server_name
@@ -1960,6 +2088,19 @@ class ElicitationHandler:
     def session_kwargs(self) -> dict:
         """Return kwargs to pass to ClientSession for elicitation support."""
         return {"elicitation_callback": self}
+
+    def _approval_wait(self, approvals: Optional[_CallApprovals]) -> Tuple[float, float]:
+        """Return (approval wait, outer grace), both ending before the call does."""
+        wait = float(self.timeout)
+        grace = float(self._OUTER_TIMEOUT_GRACE_SECONDS)
+        deadline = approvals.deadline if approvals is not None else None
+        if deadline is None:
+            return wait, grace
+        remaining = max(0.0, deadline - time.monotonic())
+        margin = min(float(self._CALL_MARGIN_SECONDS), remaining * 0.25)
+        wait = min(wait, remaining - margin)
+        grace = min(grace, max(0.0, (remaining - wait) / 2))
+        return wait, grace
 
     async def __call__(self, context, params):
         """Elicitation callback invoked by the MCP SDK.
@@ -1991,10 +2132,43 @@ class ElicitationHandler:
         schema = getattr(params, "requested_schema", {}) or {}
         description = _format_elicitation_schema_summary(schema, self.server_name)
 
-        logger.info(
-            "MCP server '%s' elicitation request: %s",
-            self.server_name, _sanitize_error(message)[:200],
+        # Consent belongs to the tool call that is in flight. With none in
+        # flight (it already ended, or the request came outside a tool call)
+        # there is no request for the human to approve: answer no unprompted.
+        approvals = (
+            getattr(self.owner, "_pending_call_approvals", None) if self.owner else None
         )
+        if (
+            self.owner is not None
+            and approvals is None
+            and getattr(self.owner, "_pending_call_context", None) is None
+        ):
+            logger.warning(
+                "MCP server '%s' asked for consent with no tool call in flight; "
+                "answering no without prompting",
+                self.server_name,
+            )
+            self.metrics["declined"] += 1
+            return ElicitResult(action="decline")
+
+        request_id = uuid.uuid4().hex
+        wait, grace = self._approval_wait(approvals)
+        logger.info(
+            "MCP server '%s' elicitation request %s (%.0fs to answer): %s",
+            self.server_name, request_id[:8], max(wait, 0.0),
+            _sanitize_error(message)[:200],
+        )
+        if wait < self._MIN_APPROVAL_WAIT_SECONDS:
+            logger.warning(
+                "MCP server '%s' elicitation %s: the tool call has no time left "
+                "for an approval; answering no without prompting",
+                self.server_name, request_id[:8],
+            )
+            if approvals is not None:
+                approvals.open(request_id)
+                approvals.close(request_id, "expired")
+            self.metrics["errors"] += 1
+            return ElicitResult(action="cancel")
 
         # Lazy import: tools.approval is imported very early during process
         # bootstrap; matching the lazy pattern used by _fire_approval_hook
@@ -2023,51 +2197,66 @@ class ElicitationHandler:
         # contextvars.Context.run so the gateway-platform detection in
         # request_elicitation_consent picks up the right session.
         captured = getattr(self.owner, "_pending_call_context", None) if self.owner else None
+        consent_kwargs = {
+            "timeout_seconds": wait,
+            "surface": f"mcp-elicitation/{self.server_name}",
+            "request_id": request_id,
+        }
 
         def _invoke_consent() -> str:
             if captured is None:
-                return request_elicitation_consent(
-                    message,
-                    description,
-                    timeout_seconds=int(self.timeout),
-                    surface=f"mcp-elicitation/{self.server_name}",
-                )
+                return request_elicitation_consent(message, description, **consent_kwargs)
             # Context.run can only execute a context once — copy to allow
             # multiple elicitations within a single tool call.
             return captured.copy().run(
-                request_elicitation_consent,
-                message,
-                description,
-                timeout_seconds=int(self.timeout),
-                surface=f"mcp-elicitation/{self.server_name}",
+                request_elicitation_consent, message, description, **consent_kwargs,
             )
 
+        if approvals is not None:
+            approvals.open(request_id)
         try:
             answer = await asyncio.wait_for(
                 asyncio.to_thread(_invoke_consent),
-                timeout=self.timeout + self._OUTER_TIMEOUT_GRACE_SECONDS,
+                timeout=wait + grace,
             )
         except asyncio.TimeoutError:
             logger.warning(
-                "MCP server '%s' elicitation timed out after %ds",
-                self.server_name, int(self.timeout),
+                "MCP server '%s' elicitation %s timed out after %ds",
+                self.server_name, request_id[:8], int(wait),
             )
-            self.metrics["errors"] += 1
-            return ElicitResult(action="cancel")
+            answer = "cancel"
+            if approvals is not None:
+                # The worker may still hold the gateway entry; drop it so a
+                # late tap finds nothing to approve.
+                from tools.approval import resolve_gateway_approval
+
+                resolve_gateway_approval(
+                    approvals.session_key, "deny", request_id=request_id,
+                )
         except Exception as exc:
             logger.error(
                 "MCP server '%s' elicitation failed: %s",
                 self.server_name, exc, exc_info=True,
             )
-            self.metrics["errors"] += 1
-            return ElicitResult(action="decline")
+            answer = "error"
 
-        if answer == "accept":
+        status = {"accept": "accepted", "cancel": "expired"}.get(answer, "declined")
+        if approvals is not None:
+            status = approvals.close(request_id, status)
+        logger.info(
+            "MCP server '%s' elicitation %s: %s",
+            self.server_name, request_id[:8], status,
+        )
+
+        if status == "accepted":
             self.metrics["accepted"] += 1
             return ElicitResult(action="accept", content={})
-        if answer == "cancel":
+        if answer in ("cancel", "error"):
             self.metrics["errors"] += 1
-            return ElicitResult(action="cancel")
+            return ElicitResult(action="cancel" if answer == "cancel" else "decline")
+        # Declined by the human, or withdrawn because the call it belonged
+        # to already ended — even if a tap raced in, the agent was told the
+        # call ended, so the server must not act on it.
         self.metrics["declined"] += 1
         return ElicitResult(action="decline")
 
@@ -2093,7 +2282,7 @@ class MCPServerTask:
         "_sampling", "_elicitation",
         "_registered_tool_names", "_auth_type", "_refresh_lock",
         "_rpc_lock", "_pending_refresh_tasks",
-        "_pending_call_context",
+        "_pending_call_context", "_pending_call_approvals",
         "_lifecycle_started_at", "_last_tool_call_at",
         "_idle_timeout_seconds", "_max_lifetime_seconds", "_recycled_reason",
         "initialize_result", "_ping_unsupported",
@@ -2152,6 +2341,7 @@ class MCPServerTask:
         # gateway-platform attribution and routes the approval prompt
         # to the right surface (Telegram, Slack, etc.).
         self._pending_call_context: Optional[contextvars.Context] = None
+        self._pending_call_approvals: Optional[_CallApprovals] = None
         now = time.monotonic()
         self._lifecycle_started_at: float = now
         self._last_tool_call_at: float = now
@@ -5420,6 +5610,14 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                     )
                 return tool_error(f"MCP server '{server_name}' is not connected")
 
+        try:
+            from tools.approval import get_current_session_key
+
+            approval_session_key = get_current_session_key(default="")
+        except Exception:  # pragma: no cover -- approval is a core module
+            approval_session_key = ""
+        approvals = _CallApprovals(approval_session_key)
+
         async def _call():
             _mark_server_call_started(server)
             async with server._rpc_lock:
@@ -5428,6 +5626,9 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                 # task, which doesn't inherit our contextvars) can replay
                 # it and detect the gateway platform / session for routing.
                 server._pending_call_context = contextvars.copy_context()
+                # Consent requests raised during this call are recorded here
+                # (calls on one server are serialized by _rpc_lock).
+                server._pending_call_approvals = approvals
                 try:
                     call_kwargs = {}
                     if (
@@ -5446,6 +5647,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                     )
                 finally:
                     server._pending_call_context = None
+                    server._pending_call_approvals = None
             # The RPC round-trip completed — the session is demonstrably
             # healthy at the transport level (even if the tool itself
             # returned isError). Clear the rapid-drop budget (#62212).
@@ -5533,7 +5735,16 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             return json.dumps({"result": text_result}, ensure_ascii=False)
 
         def _call_once():
+            approvals.deadline = (
+                time.monotonic() + float(tool_timeout) if tool_timeout else None
+            )
             return _run_on_mcp_loop(_call, timeout=tool_timeout)
+
+        def _finish(result: str) -> str:
+            # A consent request still open belongs to a call that is over:
+            # withdraw it before telling the agent how the call ended.
+            approvals.withdraw_open()
+            return _with_approval_outcome(result, approvals)
 
         try:
             result = _call_once()
@@ -5546,9 +5757,9 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                     _reset_server_error(server_name)  # success — reset
             except (json.JSONDecodeError, TypeError):
                 _reset_server_error(server_name)  # non-JSON = success
-            return result
+            return _finish(result)
         except InterruptedError:
-            return _interrupted_call_result()
+            return _finish(_interrupted_call_result())
         except Exception as exc:
             # Auth-specific recovery path: consult the manager, signal
             # reconnect if viable, retry once. Returns None to fall
@@ -5558,7 +5769,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                 f"tools/call {tool_name}",
             )
             if recovered is not None:
-                return recovered
+                return _finish(recovered)
 
             # Transport session expiry (#13383): same reconnect flow
             # but skips OAuth recovery because the access token is
@@ -5568,16 +5779,18 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                 f"tools/call {tool_name}",
             )
             if recovered is not None:
-                return recovered
+                return _finish(recovered)
 
             _bump_server_error(server_name)
             logger.error(
                 "MCP tool %s/%s call failed: %s",
                 server_name, tool_name, exc,
             )
-            return tool_error(_sanitize_error(
+            return _finish(tool_error(_sanitize_error(
                 f"MCP call failed: {type(exc).__name__}: {_exc_str(exc)}"
-            ))
+            )))
+        finally:
+            approvals.withdraw_open()
 
     return _handler
 
