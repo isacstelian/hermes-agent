@@ -123,7 +123,11 @@ def magic(monkeypatch):
         mcp_tool._stop_mcp_loop()
 
 
-def _start_turn(tool_timeout: float, to: str = "client@example.test"):
+def _start_turn(
+    tool_timeout: float,
+    to: str = "client@example.test",
+    tool_name: str = "email_send",
+):
     """Run email_send from a gateway turn thread; the human sees prompts."""
     from gateway.session_context import clear_session_vars, set_session_vars
     from tools.approval import (
@@ -141,7 +145,7 @@ def _start_turn(tool_timeout: float, to: str = "client@example.test"):
         register_gateway_notify(SESSION, lambda data: prompts.append(dict(data)))
         started = time.monotonic()
         try:
-            handler = mcp_tool._make_tool_handler("magic", "email_send", tool_timeout)
+            handler = mcp_tool._make_tool_handler("magic", tool_name, tool_timeout)
             box["result"] = handler({"to": to})
         finally:
             box["elapsed"] = time.monotonic() - started
@@ -220,6 +224,25 @@ def test_accepted_approval_sends_once_and_keeps_the_plain_result(magic):
 
     assert json.loads(box["result"]) == {"result": "Email trimis."}
     assert magic.outbox == ["client@example.test"]
+
+
+def test_drive_share_uses_the_same_bound_consent_guard(magic):
+    """Drive sharing also requires the call's own elicitation approval."""
+    from tools.approval import resolve_gateway_approval
+
+    thread, prompts, box = _start_turn(
+        tool_timeout=30.0, to="drive-file-123", tool_name="drive_share",
+    )
+    assert _wait_for(lambda: len(prompts) == 1)
+    assert resolve_gateway_approval(
+        SESSION, "deny", request_id=prompts[0]["request_id"],
+    ) == 1
+    thread.join(10)
+
+    approval = _approval(box["result"])
+    assert approval["status"] == "declined"
+    assert approval["action_executed"] is False
+    assert magic.outbox == []
 
 
 def test_interrupted_call_withdraws_its_approval_so_a_late_confirm_sends_nothing(magic):
