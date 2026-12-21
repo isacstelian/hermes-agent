@@ -1130,7 +1130,11 @@ class TeamsAdapter(BasePlatformAdapter):
                 ),
             )
 
-        resolve_gateway_approval(session_key, choice)
+        request_id = str(data.get("request_id") or "")
+        if request_id:
+            count = resolve_gateway_approval(session_key, choice, request_id=request_id)
+        else:
+            count = resolve_gateway_approval(session_key, choice)
 
         label_map = {
             "once": "✅ Allowed (once)",
@@ -1138,6 +1142,11 @@ class TeamsAdapter(BasePlatformAdapter):
             "always": "✅ Always allowed",
             "deny": "❌ Denied",
         }
+        if not count:
+            label_map = {
+                key: "⌛ Approval expired — command was not run (already timed out or resolved elsewhere)."
+                for key in label_map
+            }
         cmd = data.get("cmd", "")
         desc = data.get("desc", "")
         body = []
@@ -1165,6 +1174,7 @@ class TeamsAdapter(BasePlatformAdapter):
         allow_permanent: bool = True,
         allow_session: bool = True,
         smart_denied: bool = False,
+        request_id: Optional[str] = None,
     ) -> SendResult:
         """Send an Adaptive Card approval prompt with Allow/Deny buttons."""
         if not self._app:
@@ -1176,6 +1186,7 @@ class TeamsAdapter(BasePlatformAdapter):
             "session_key": session_key,
             "cmd": command[:200] + "..." if len(command) > 200 else command,
             "desc": description,
+            "request_id": request_id or "",
         }
 
         actions = [ExecuteAction(

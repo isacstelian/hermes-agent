@@ -5639,7 +5639,9 @@ class GatewaySlashCommandsMixin:
         lines.append("Invoke a bundle with `/<slug>` to load all its skills.")
         return "\n".join(lines)
 
-    async def _handle_approve_command(self, event: MessageEvent) -> Optional[str]:
+    async def _handle_approve_command(
+        self, event: MessageEvent, *, request_id: Optional[str] = None,
+    ) -> Optional[str]:
         """Handle /approve command — unblock waiting agent thread(s).
 
         The agent thread(s) are blocked inside tools/approval.py waiting for
@@ -5658,12 +5660,14 @@ class GatewaySlashCommandsMixin:
             /approve all session  — approve all + remember for session
             /approve always       — approve oldest + remember permanently
             /approve all always   — approve all + remember permanently
+
+        *request_id* (plain-text replies only) approves exactly that request.
         """
         source = event.source
         session_key = self._session_key_for_source(source)
 
         from tools.approval import (
-            resolve_gateway_approval, has_blocking_approval,
+            resolve_gateway_approval, has_blocking_approval, list_gateway_approvals,
         )
 
         if not has_blocking_approval(session_key):
@@ -5677,6 +5681,11 @@ class GatewaySlashCommandsMixin:
         resolve_all = "all" in args
         remaining = [a for a in args if a != "all"]
 
+        if not request_id and not resolve_all and not remaining:
+            waiting = list_gateway_approvals(session_key)
+            if len(waiting) > 1:
+                return t("gateway.approve.ambiguous_plaintext", count=len(waiting))
+
         if any(a in {"always", "permanent", "permanently"} for a in remaining):
             choice = "always"
         elif any(a in {"session", "ses"} for a in remaining):
@@ -5684,7 +5693,10 @@ class GatewaySlashCommandsMixin:
         else:
             choice = "once"
 
-        count = resolve_gateway_approval(session_key, choice, resolve_all=resolve_all)
+        if request_id:
+            count = resolve_gateway_approval(session_key, choice, request_id=request_id)
+        else:
+            count = resolve_gateway_approval(session_key, choice, resolve_all=resolve_all)
         if not count:
             return t("gateway.approve.no_pending")
 
@@ -5735,9 +5747,17 @@ class GatewaySlashCommandsMixin:
         if reason:
             reason = reason[:280].strip()
 
+        from tools.approval import list_gateway_approvals
+
+        waiting = list_gateway_approvals(session_key)
+        if not resolve_all and len(waiting) > 1:
+            return t(
+                "gateway.approve.ambiguous_plaintext",
+                count=len(waiting),
+            )
+
         count = resolve_gateway_approval(
-            session_key, "deny", resolve_all=resolve_all,
-            reason=reason or None,
+            session_key, "deny", resolve_all=resolve_all, reason=reason or None,
         )
         if not count:
             return t("gateway.deny.no_pending")

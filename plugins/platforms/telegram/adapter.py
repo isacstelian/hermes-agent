@@ -906,6 +906,9 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
         self._choice_picker_state: Dict[str, dict] = {}
         # Approval button state: message_id → session_key
         self._approval_state: Dict[int, str] = {}
+        # approval_id → the gateway request id the buttons were sent for, so
+        # a tap resolves that request and not the session's oldest (#1225).
+        self._approval_request_ids: Dict[int, str] = {}
         # Slash-confirm button state: confirm_id → session_key (for /reload-mcp
         # and any other slash-confirm prompts; see GatewayRunner._request_slash_confirm).
         self._slash_confirm_state: Dict[str, str] = {}
@@ -6187,11 +6190,14 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
         allow_permanent: bool = True,
         allow_session: bool = True,
         smart_denied: bool = False,
+        request_id: Optional[str] = None,
     ) -> SendResult:
         """Send an inline-keyboard approval prompt with interactive buttons.
 
         The buttons call ``resolve_gateway_approval()`` to unblock the waiting
-        agent thread — same mechanism as the text ``/approve`` flow.
+        agent thread — same mechanism as the text ``/approve`` flow. With a
+        *request_id* they resolve exactly that request; without one, the
+        session's oldest.
         """
         if not self._bot:
             return SendResult(success=False, error="Not connected")
@@ -6250,6 +6256,8 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
 
             # Store session_key keyed by approval_id for the callback handler
             self._approval_state[approval_id] = session_key
+            if request_id:
+                self._approval_request_ids[approval_id] = request_id
 
             return SendResult(success=True, message_id=str(msg.message_id))
         except Exception as e:
@@ -7137,6 +7145,9 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
                     return
 
                 session_key = self._approval_state.pop(approval_id, None)
+                request_id = getattr(self, "_approval_request_ids", {}).pop(
+                    approval_id, None
+                )
                 if not session_key:
                     await query.answer(text="This approval has already been resolved.")
                     return
@@ -7151,10 +7162,16 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
                 # regression follow-up: 60s waits made stale taps common).
                 try:
                     from tools.approval import resolve_gateway_approval
-                    count = resolve_gateway_approval(session_key, choice)
+                    if request_id:
+                        count = resolve_gateway_approval(
+                            session_key, choice, request_id=request_id,
+                        )
+                    else:
+                        count = resolve_gateway_approval(session_key, choice)
                     logger.info(
-                        "Telegram button resolved %d approval(s) for session %s (choice=%s, user=%s)",
+                        "Telegram button resolved %d approval(s) for session %s (choice=%s, user=%s, request=%s)",
                         count, session_key, choice, user_display,
+                        request_id[:8] if request_id else "oldest",
                     )
                 except Exception as exc:
                     logger.error("Failed to resolve gateway approval from Telegram button: %s", exc)

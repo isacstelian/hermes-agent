@@ -66,6 +66,7 @@ gateway:
     session_plural:        "✅ Comandi approvati (modello approvato per questa sessione) ({count} comandi). L'agente sta riprendendo..."
     always_singular:       "✅ Comando approvato (modello approvato in modo permanente). L'agente sta riprendendo..."
     always_plural:         "✅ Comandi approvati (modello approvato in modo permanente) ({count} comandi). L'agente sta riprendendo..."
+    ambiguous_plaintext:   "⚠️ Ci sono {count} approvazioni in attesa, quindi una risposta semplice non indica quale intendi. Non è stato approvato nulla. Tocca il pulsante sotto la richiesta che vuoi."
 
   background:
     usage:                 "Uso: /background <prompt>\nEsempio: /background Riassumi le principali notizie di HN di oggi\n\nEsegue il prompt in una sessione separata. Puoi continuare a chattare — il risultato apparirà qui al termine."

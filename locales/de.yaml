@@ -66,6 +66,7 @@ gateway:
     session_plural:        "✅ Befehle genehmigt (Muster für diese Sitzung genehmigt) ({count} Befehle). Der Agent wird fortgesetzt..."
     always_singular:       "✅ Befehl genehmigt (Muster dauerhaft genehmigt). Der Agent wird fortgesetzt..."
     always_plural:         "✅ Befehle genehmigt (Muster dauerhaft genehmigt) ({count} Befehle). Der Agent wird fortgesetzt..."
+    ambiguous_plaintext:   "⚠️ {count} Genehmigungen warten, daher lässt sich aus einer einfachen Antwort nicht erkennen, welche gemeint ist. Nichts wurde genehmigt. Tippen Sie auf die Schaltfläche unter der gewünschten Anfrage."
 
   background:
     usage:                 "Verwendung: /background <prompt>\nBeispiel: /background Fasse die Top-HN-Storys von heute zusammen\n\nFührt den Prompt in einer separaten Sitzung aus. Sie können weiter chatten — das Ergebnis erscheint hier, wenn es fertig ist."

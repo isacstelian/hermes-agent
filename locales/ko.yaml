@@ -66,6 +66,7 @@ gateway:
     session_plural:        "✅ 명령이 승인되었습니다 (이 세션 동안 패턴 승인됨) ({count}개). 에이전트가 재개됩니다..."
     always_singular:       "✅ 명령이 승인되었습니다 (패턴 영구 승인됨). 에이전트가 재개됩니다..."
     always_plural:         "✅ 명령이 승인되었습니다 (패턴 영구 승인됨) ({count}개). 에이전트가 재개됩니다..."
+    ambiguous_plaintext:   "⚠️ 승인 대기 중인 요청이 {count}개 있어 일반 답장으로는 어느 요청인지 알 수 없습니다. 아무것도 승인되지 않았습니다. 원하는 요청 아래의 버튼을 누르세요."
 
   background:
     usage:                 "사용법: /background <prompt>\n예시: /background 오늘 HN 인기 글을 요약해줘\n\n프롬프트를 별도 세션에서 실행합니다. 계속 대화할 수 있으며, 완료되면 결과가 여기에 표시됩니다."

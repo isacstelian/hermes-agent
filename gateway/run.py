@@ -720,6 +720,45 @@ def _redact_approval_command(cmd: "str | None") -> str:
     return redact_sensitive_text(str(cmd or ""), force=True)
 
 
+def _exec_approval_request_kwargs(send_exec_approval, approval_data: dict) -> dict:
+    """Pass the approval's request id to adapters whose buttons can carry it.
+
+    A button bound to its request resolves that request, not the oldest one
+    waiting in the session (#1225). Adapters without the parameter keep their
+    old behaviour. Module-level so the wiring is unit-testable.
+    """
+    request_id = approval_data.get("request_id")
+    if not request_id:
+        return {}
+    try:
+        params = inspect.signature(send_exec_approval).parameters
+    except (TypeError, ValueError):
+        return {}
+    return {"request_id": request_id} if "request_id" in params else {}
+
+
+# Bare replies that mean "yes, do it" — in English and in Romanian, which the
+# BOARD assistants speak. Used to route a reply to a waiting approval and to
+# keep such a reply out of a running turn that asked for nothing (#1225).
+_BARE_APPROVE_WORDS = frozenset({
+    "approve", "yes", "ok", "okay", "confirm", "y", "👍",
+    "da", "confirma", "confirmă", "confirmat", "trimite", "aprob",
+})
+_BARE_DENY_WORDS = frozenset({"deny", "no", "reject", "cancel", "n", "👎"})
+_BARE_COMMAND_APPROVE_WORDS = frozenset({
+    "approve", "yes", "ok", "okay", "confirm", "y", "👍",
+})
+_BARE_SEND_APPROVE_WORDS = frozenset({
+    "da", "confirma", "confirmă", "confirmat", "trimite", "aprob",
+})
+_BARE_SEND_DENY_WORDS = frozenset({"nu", "anulează", "anuleaza"})
+
+
+def _bare_reply_word(text: "str | None") -> str:
+    """Lower-case a short reply and drop trailing punctuation ("Confirm." → "confirm")."""
+    return (text or "").strip().lower().rstrip(".!?…").strip()
+
+
 def _format_exec_approval_fallback(
     command: str,
     description: str,
@@ -6071,6 +6110,9 @@ class TurnRunner:
                             allow_permanent=approval_data.get("allow_permanent", True),
                             allow_session=approval_data.get("allow_session", True),
                             smart_denied=approval_data.get("smart_denied", False),
+                            **_exec_approval_request_kwargs(
+                                ctx._status_adapter.send_exec_approval, approval_data,
+                            ),
                         ),
                         ctx._loop_for_step,
                         logger=logger,
@@ -9964,16 +10006,23 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # string.  The busy-handler path does not auto-send that return, so
         # we deliver it ourselves (mirroring the draining-case send above).
         try:
-            from tools.approval import has_blocking_approval
+            from tools.approval import has_blocking_approval, list_gateway_approvals
             if event.allow_gateway_control and has_blocking_approval(session_key):
-                _raw_text = (event.text or "").strip().lower()
-                _approve_words = {"approve", "yes", "ok", "okay", "confirm", "y", "👍"}
-                _deny_words = {"deny", "no", "reject", "cancel", "n", "👎"}
+                _raw_text = _bare_reply_word(event.text)
                 _approval_handler = None
                 _normalized_args = ""
-                if _raw_text in _approve_words:
+                _waiting_entries = list_gateway_approvals(session_key)
+                _send_only = bool(_waiting_entries) and all(
+                    entry.get("pattern_key") == "mcp_elicitation"
+                    for entry in _waiting_entries
+                )
+                if _raw_text in _BARE_COMMAND_APPROVE_WORDS or (
+                    _raw_text in _BARE_SEND_APPROVE_WORDS and _send_only
+                ):
                     _approval_handler = self._handle_approve_command
-                elif _raw_text in _deny_words:
+                elif _raw_text in _BARE_DENY_WORDS or (
+                    _raw_text in _BARE_SEND_DENY_WORDS and len(_waiting_entries) == 1
+                ):
                     _approval_handler = self._handle_deny_command
                 elif _raw_text in {"always", "approve always", "always approve"}:
                     _approval_handler = self._handle_approve_command
@@ -9981,6 +10030,34 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 elif _raw_text in {"session", "approve session", "session approve"}:
                     _approval_handler = self._handle_approve_command
                     _normalized_args = "session"
+                _approve_kwargs: Dict[str, Any] = {}
+                if _approval_handler in (self._handle_approve_command, self._handle_deny_command):
+                    # A plain-text yes names no request. It approves the one
+                    # request waiting here, by its id, and nothing when two
+                    # wait — the oldest may belong to another turn (#1225).
+                    _waiting = [
+                        d.get("request_id") for d in list_gateway_approvals(session_key)
+                    ]
+                    if len(_waiting) > 1:
+                        logger.info(
+                            "Plain-text approval not applied: %d approvals wait in session %s",
+                            len(_waiting), session_key,
+                        )
+                        _adapter = self._adapter_for_source(event.source)
+                        if _adapter:
+                            _anchor = self._reply_anchor_for_event(event)
+                            await _adapter._send_with_retry(
+                                chat_id=event.source.chat_id,
+                                content=t(
+                                    "gateway.approve.ambiguous_plaintext",
+                                    count=len(_waiting),
+                                ),
+                                reply_to=_anchor,
+                                metadata=self._thread_metadata_for_source(event.source, _anchor),
+                            )
+                        return True
+                    if _waiting and _waiting[0] and _approval_handler == self._handle_approve_command:
+                        _approve_kwargs["request_id"] = _waiting[0]
                 if _approval_handler is not None:
                     # Synthesize the canonical "/approve [args]" / "/deny"
                     # command text so the slash handlers parse modifiers via
@@ -9988,12 +10065,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     # MessageEvent.is_command()/get_command_args() only
                     # recognize the "/" prefix, not the per-platform display
                     # prefix ("!" on Slack/Matrix).
-                    _verb = "approve" if _approval_handler is self._handle_approve_command else "deny"
+                    _verb = "approve" if _approval_handler == self._handle_approve_command else "deny"
                     _synth = f"/{_verb}"
                     if _normalized_args:
                         _synth = f"{_synth} {_normalized_args}"
                     event.text = _synth
-                    _reply = await _approval_handler(event)
+                    _reply = await _approval_handler(event, **_approve_kwargs)
                     logger.info(
                         "Approval response via plain text: session=%s verb=%s args=%r",
                         session_key, _verb, _normalized_args,
@@ -10081,6 +10158,23 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             logger.info(
                 "Demoting busy_input_mode 'interrupt' to 'queue' for session %s "
                 "because context compression is in flight (#56391)",
+                session_key,
+            )
+            effective_mode = "queue"
+        # #1225 — A bare "Confirm" / "Da" / "Trimite" reaching here found no
+        # approval waiting in this session (that case returned above). It
+        # answers a question this running turn never asked, so it must not
+        # interrupt, steer or redirect it as a "user correction": it waits as
+        # the next ordinary message. Every other message keeps the mode.
+        if (
+            effective_mode in ("interrupt", "steer")
+            and event.message_type == MessageType.TEXT
+            and not event.media_urls
+            and _bare_reply_word(event.text) in _BARE_APPROVE_WORDS
+        ):
+            logger.info(
+                "Queueing bare approval reply for session %s instead of "
+                "delivering it into the running turn: no approval waits there (#1225)",
                 session_key,
             )
             effective_mode = "queue"
