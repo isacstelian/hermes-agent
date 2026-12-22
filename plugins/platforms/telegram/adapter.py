@@ -7214,7 +7214,7 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
             if not allowed:
                 await self._bot.send_message(
                     chat_id=normalize_telegram_chat_id(chat_id),
-                    text="Audio-ul nu se mai poate genera luna aceasta: s-a atins plafonul lunar.",
+                    text="S-a atins plafonul lunar pentru audio. Poți încerca din nou de luna viitoare.",
                     reply_to_message_id=int(row["message_id"]) if row.get("message_id") else None,
                     **self._thread_kwargs_for_send(chat_id, row.get("thread_id"), {"thread_id": row.get("thread_id")}),
                 )
@@ -7264,7 +7264,7 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
                         units=failed_units, credits=failed_credits, cost_eur=failed_cost,
                     )
                 logger.warning("listen button generation failed: %s", _redact_telegram_error_text(primary_error or (result or {}).get("error") or "provider_returned_failure"))
-                await self._bot.send_message(chat_id=normalize_telegram_chat_id(chat_id), text="Nu am putut genera audio-ul acum.", reply_to_message_id=int(row["message_id"]) if row.get("message_id") else None, **self._thread_kwargs_for_send(chat_id, row.get("thread_id"), {"thread_id": row.get("thread_id")}))
+                await self._bot.send_message(chat_id=normalize_telegram_chat_id(chat_id), text="Nu am putut genera audio-ul acum. Apasă din nou pe „Ascultă” puțin mai târziu.", reply_to_message_id=int(row["message_id"]) if row.get("message_id") else None, **self._thread_kwargs_for_send(chat_id, row.get("thread_id"), {"thread_id": row.get("thread_id")}))
                 return
 
             paths = [str(path) for path in (result.get("file_paths") or [result.get("file_path")]) if path]
@@ -7289,7 +7289,7 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
         except Exception as exc:
             logger.warning("listen button delivery failed: %s", _redact_telegram_error_text(exc))
             try:
-                await self._bot.send_message(chat_id=normalize_telegram_chat_id(chat_id), text="Nu am putut genera audio-ul acum.", reply_to_message_id=int(row["message_id"]) if row.get("message_id") else None, **self._thread_kwargs_for_send(chat_id, row.get("thread_id"), {"thread_id": row.get("thread_id")}))
+                await self._bot.send_message(chat_id=normalize_telegram_chat_id(chat_id), text="Nu am putut genera audio-ul acum. Apasă din nou pe „Ascultă” puțin mai târziu.", reply_to_message_id=int(row["message_id"]) if row.get("message_id") else None, **self._thread_kwargs_for_send(chat_id, row.get("thread_id"), {"thread_id": row.get("thread_id")}))
             except Exception:
                 logger.warning("listen button failure notice failed", exc_info=True)
         finally:
@@ -7358,10 +7358,10 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
                 if now - started < 600
             }
             if token in self._listen_in_progress:
-                await query.answer(text="Audio-ul e în lucru")
+                await query.answer(text="Audio-ul e în lucru.")
                 return
             self._listen_in_progress[token] = now
-            await query.answer(text="Pregătesc audio…")
+            await query.answer(text="Pregătesc audio-ul…")
             task = asyncio.create_task(self._generate_listen_audio(
                 token, row, normalized_query_chat_id, caller_id,
             ))

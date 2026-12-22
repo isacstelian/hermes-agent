@@ -45,7 +45,7 @@ def test_callback_tasks_are_tracked_and_second_tap_gets_busy_toast(tmp_path, mon
         await adapter._handle_callback_query(update, None)
         await adapter._handle_callback_query(update, None)
         await asyncio.sleep(0.01)
-        assert calls == ["Pregătesc audio…", "Audio-ul e în lucru"]
+        assert calls == ["Pregătesc audio-ul…", "Audio-ul e în lucru."]
         await asyncio.gather(*adapter._listen_tasks)
 
     asyncio.run(run())
