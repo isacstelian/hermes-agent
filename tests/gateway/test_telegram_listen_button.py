@@ -62,7 +62,7 @@ def test_claim_can_be_reused_after_failure(tmp_path):
 def test_old_listen_rows_are_cleaned(tmp_path):
     import sqlite3, time
     path = tmp_path / "listen.sqlite"
-    store = ListenButtonStore(path)
+    ListenButtonStore(path)
     conn = sqlite3.connect(path)
     conn.execute("UPDATE listen_button SET created_at=?", (time.time() - 31 * 86400,))
     conn.commit()
