@@ -7342,17 +7342,27 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
         if data.startswith("la:"):
             token = data[3:]
             caller_id = str(getattr(query.from_user, "id", ""))
+
+            async def answer_listen(text):
+                # A tap queued while the gateway was off arrives at startup
+                # (the queue is kept since 2792401a) and Telegram refuses the
+                # answer ("Query is too old"). The toast is lost; the tap is not.
+                try:
+                    await query.answer(text=text)
+                except Exception as exc:
+                    logger.info("listen button: callback answer failed: %s", _redact_telegram_error_text(exc))
+
             if not self._is_callback_user_authorized(
                 caller_id, chat_id=query_chat_id, chat_type=str(query_chat_type or ""),
                 thread_id=str(query_thread_id) if query_thread_id is not None else None,
                 user_name=query_user_name,
             ):
-                await query.answer(text="⛔ Nu ai acces la acest buton.")
+                await answer_listen("⛔ Nu ai acces la acest buton.")
                 return
             store = self._get_listen_store()
             row = store.get(token) if store else None
             if not row or str(row["chat_id"]) != normalized_query_chat_id:
-                await query.answer(text="Butonul a expirat.")
+                await answer_listen("Butonul a expirat.")
                 return
             now = time.monotonic()
             self._listen_in_progress = {
@@ -7360,10 +7370,10 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
                 if now - started < 600
             }
             if token in self._listen_in_progress:
-                await query.answer(text="Audio-ul e în lucru.")
+                await answer_listen("Audio-ul e în lucru.")
                 return
             self._listen_in_progress[token] = now
-            await query.answer(text="Pregătesc audio-ul…")
+            await answer_listen("Pregătesc audio-ul…")
             task = asyncio.create_task(self._generate_listen_audio(
                 token, row, normalized_query_chat_id, caller_id,
             ))

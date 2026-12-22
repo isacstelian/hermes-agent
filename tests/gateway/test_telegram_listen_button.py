@@ -52,6 +52,54 @@ def test_callback_tasks_are_tracked_and_second_tap_gets_busy_toast(tmp_path, mon
     application._raise_system_errors = False
 
 
+def test_a_tap_queued_during_a_restart_still_generates_and_frees_the_button(tmp_path):
+    pytest.importorskip("telegram")
+    from telegram.error import BadRequest
+    from telegram import Application
+    from plugins.platforms.telegram.adapter import TelegramAdapter
+    from gateway.listen_button import ListenButtonStore
+
+    application = Application.builder().token("123456:TESTTOKEN").build()
+    adapter = object.__new__(TelegramAdapter)
+    adapter._app = application
+    adapter._bot = object()
+    adapter._hermes_home = tmp_path
+    adapter._listen_store = ListenButtonStore(tmp_path / "listen.sqlite")
+    adapter._listen_tasks = set()
+    adapter._listen_in_progress = {}
+    adapter._listen_button_enabled = lambda: True
+    adapter._telegram_auto_allow_groups_from_trusted_adders = lambda: False
+    adapter._is_callback_user_authorized = lambda *args, **kwargs: True
+
+    row = {"token": "abc", "chat_id": "42", "thread_id": "7", "message_id": "9", "text": "Salut", "telegram_file_id": None}
+    adapter._listen_store.get = lambda token: row
+    generated = []
+
+    async def too_old(text=None, **kwargs):
+        raise BadRequest("Query is too old and response timeout expired or query id is invalid")
+
+    async def generate(token, *args, **kwargs):
+        generated.append(token)
+        adapter._listen_in_progress.pop(token, None)
+
+    adapter._generate_listen_audio = generate
+    user = SimpleNamespace(id=5, first_name="Test")
+    chat = SimpleNamespace(id=42, type="private")
+    message = SimpleNamespace(message_id=9, chat_id=42, chat=chat, message_thread_id=7)
+    query = SimpleNamespace(from_user=user, message=message, data="la:abc")
+    query.answer = too_old
+    update = SimpleNamespace(callback_query=query)
+
+    async def run():
+        await adapter._handle_callback_query(update, None)
+        await asyncio.gather(*adapter._listen_tasks)
+
+    asyncio.run(run())
+    application._raise_system_errors = False
+    assert generated == ["abc"]
+    assert "abc" not in adapter._listen_in_progress
+
+
 def test_generation_reserves_budget_and_uses_fallback(tmp_path, monkeypatch):
     from gateway.listen_button import ListenButtonStore
     from gateway.platforms.base import SendResult
