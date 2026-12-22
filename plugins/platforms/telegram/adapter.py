@@ -3469,16 +3469,16 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
                     await self._send_listen_file_id(chat_id, file_id, None, metadata)
                 except Exception:
                     logger.warning("[%s] cached listen audio retry failed", self.name, exc_info=True)
-                    await self.send(chat_id, "Nu am putut trimite audio-ul acum.", metadata=metadata)
-            return await answer_callback(query, "Audio retrimis")
+                    await self.send(chat_id, "Nu am putut trimite audio-ul acum. Apasă din nou pe „Ascultă” puțin mai târziu.", metadata=metadata)
+            return await answer_callback(query, "Am retrimis audio-ul.")
         try:
             claimed = await asyncio.to_thread(self._listen_store().claim, token)
         except Exception:
             logger.warning("[%s] listen-button claim failed", self.name, exc_info=True)
             return await answer_callback(query, "Butonul a expirat.")
         if not claimed:
-            return await answer_callback(query, "Audio-ul e în lucru")
-        await answer_callback(query, "Pregătesc audio…")
+            return await answer_callback(query, "Audio-ul e în lucru.")
+        await answer_callback(query, "Pregătesc audio-ul…")
         user_id = str(getattr(query.from_user, "id", ""))
         task = asyncio.create_task(self._generate_listen_audio(
             token, chat_id, thread_id, message_id, str(text), user_id, metadata))
@@ -3521,6 +3521,7 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
         active_row_id = None
         generation_ready = False
         usage_update_failed = False
+        primary_settled = False  # row_id already carries its final status and billed cost
 
         def _billed_chars(result: dict[str, Any], provider_name: str) -> int:
             if provider_name != "elevenlabs":
@@ -3556,7 +3557,7 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
                 feature="audio", units=units, credits=credits, token=token)
             active_row_id = row_id
             if not allowed:
-                await self.send(chat_id, "Audio-ul nu se mai poate genera luna aceasta: s-a atins plafonul lunar.", metadata=metadata)
+                await self.send(chat_id, "S-a atins plafonul lunar pentru audio. Poți încerca din nou de luna viitoare.", metadata=metadata)
                 return
             cfg = self._listen_button_config()
             tts_cfg = self._tts_config()
@@ -3575,16 +3576,17 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
                 usage_update_failed = not await _update_usage_safely(
                     row_id, status="failed", provider=provider, model=model,
                     units=billed_chars, credits=billed_credits, cost_eur=billed_cost)
+                primary_settled = not usage_update_failed
                 fallback = str(cfg.get("fallback_provider") or "").strip().lower()
                 if not fallback:
-                    await self.send(chat_id, "Nu am putut genera audio-ul acum.", metadata=metadata)
+                    await self.send(chat_id, "Nu am putut genera audio-ul acum. Apasă din nou pe „Ascultă” puțin mai târziu.", metadata=metadata)
                     return
                 _fallback_allowed, fallback_id = await asyncio.to_thread(
                     reserve_usage, budget_path, monthly_eur=monthly, estimated_eur=0.0,
                     profile=profile, platform="telegram", chat_id=chat_id, user_id=user_id,
                     feature="audio", units=units, credits=0.0, token=token, provider=fallback)
                 if not _fallback_allowed:
-                    await self.send(chat_id, "Nu am putut genera audio-ul acum.", metadata=metadata)
+                    await self.send(chat_id, "Nu am putut genera audio-ul acum. Apasă din nou pe „Ascultă” puțin mai târziu.", metadata=metadata)
                     return
                 active_row_id = fallback_id
                 raw = await asyncio.to_thread(text_to_speech_with_provider, clean, provider=fallback, output_path=path)
@@ -3598,7 +3600,7 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
                     fallback_id, status="fallback" if result.get("success") else "failed",
                     provider=provider, model=model, units=0, credits=0.0, cost_eur=0.0)
             if not result.get("success"):
-                await self.send(chat_id, "Nu am putut genera audio-ul acum.", metadata=metadata)
+                await self.send(chat_id, "Nu am putut genera audio-ul acum. Apasă din nou pe „Ascultă” puțin mai târziu.", metadata=metadata)
                 return
             files = [str(p) for p in (result.get("file_paths") or [result.get("file_path")]) if p]
             if not files:
@@ -3607,7 +3609,7 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
                 usage_update_failed = not await _update_usage_safely(
                     active_row_id, status="failed", provider=provider, model=model,
                     units=billed_chars, credits=billed_credits, cost_eur=billed_cost)
-                await self.send(chat_id, "Nu am putut genera audio-ul acum.", metadata=metadata)
+                await self.send(chat_id, "Nu am putut genera audio-ul acum. Apasă din nou pe „Ascultă” puțin mai târziu.", metadata=metadata)
                 return
             billed_chars = _billed_chars(result, provider)
             billed_credits, billed_cost = _cost_for_chars(billed_chars)
@@ -3626,10 +3628,10 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
                 await asyncio.to_thread(self._listen_store().set_file_id, token, first_file_id)
         except Exception:
             logger.warning("Telegram listen-button generation failed", exc_info=True)
-            if row_id is not None and not generation_ready and not usage_update_failed:
+            if row_id is not None and not generation_ready and not usage_update_failed and not primary_settled:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(update_usage, budget_path, row_id, status="failed", cost_eur=0.0)
-            await self.send(chat_id, "Nu am putut genera audio-ul acum.", metadata=metadata)
+            await self.send(chat_id, "Nu am putut genera audio-ul acum. Apasă din nou pe „Ascultă” puțin mai târziu.", metadata=metadata)
         finally:
             for audio_path in files:
                 with contextlib.suppress(OSError): os.unlink(audio_path)
