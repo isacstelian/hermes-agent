@@ -17,20 +17,26 @@ CREATE TABLE IF NOT EXISTS listen_button (
 class ListenButtonStore:
     def __init__(self, path: str | Path):
         self.path = Path(path).expanduser()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            self.path.parent.chmod(0o700)
-        except OSError:
-            pass
+        if not self.path.parent.exists():
+            self.path.parent.mkdir(parents=True, mode=0o700)
         conn = self._connect()
         conn.close()
 
     def _connect(self):
         conn = sqlite3.connect(self.path, timeout=30.0)
-        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=30000")
+        for attempt in range(10):
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                break
+            except sqlite3.OperationalError:
+                if attempt == 9:
+                    conn.close()
+                    raise
+                time.sleep(0.01 * (attempt + 1))
         conn.execute(_SCHEMA)
         conn.execute("DELETE FROM listen_button WHERE created_at < ?", (time.time() - 30 * 86400,))
+        conn.execute("UPDATE listen_button SET in_progress=0 WHERE in_progress=1 AND created_at < ?", (time.time() - 10 * 60,))
         conn.commit()
         return conn
 
