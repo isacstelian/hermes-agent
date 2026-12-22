@@ -1716,7 +1716,7 @@ DEFAULT_CONFIG = {
     # Shared billable media budget. Disabled behavior is preserved by the
     # optional listen button above and by the zero-cost default ledger.
     "media_budget": {
-        "ledger_path": "/home/magic/.hermes/shared/media-usage.sqlite",
+        "ledger_path": "",
         "monthly_eur": 150,
         "audio": {
             "credits_per_char": 0.25,

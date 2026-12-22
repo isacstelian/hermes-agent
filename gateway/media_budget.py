@@ -1,110 +1,125 @@
 """Shared SQLite ledger for billable media generation."""
-
 from __future__ import annotations
-
-import argparse
-import os
-import sqlite3
-from datetime import datetime, timezone
+import argparse, os, sqlite3, time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-
 from hermes_constants import get_hermes_home
 
+_SCHEMA = """CREATE TABLE IF NOT EXISTS media_usage (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts_utc TEXT NOT NULL, day_utc TEXT NOT NULL, month_utc TEXT NOT NULL,
+  profile TEXT NOT NULL, platform TEXT NOT NULL, chat_id TEXT,
+  user_id TEXT, feature TEXT NOT NULL, provider TEXT, model TEXT,
+  units REAL NOT NULL DEFAULT 0, credits REAL NOT NULL DEFAULT 0,
+  cost_eur REAL NOT NULL DEFAULT 0, status TEXT NOT NULL, token TEXT,
+  updated_utc TEXT
+)"""
 
 def _default_path() -> Path:
-    return get_hermes_home() / "media-usage.sqlite"
+    home = get_hermes_home().resolve()
+    return (home.parent.parent if home.parent.name == "profiles" else home) / "shared" / "media-usage.sqlite"
 
+def _now(): return datetime.now(timezone.utc)
+def _stamp(value): return value.strftime("%Y-%m-%dT%H:%M:%SZ")
+def _profile_name():
+    try:
+        from hermes_cli.profiles import get_active_profile_name
+        return get_active_profile_name()
+    except Exception:
+        return "default"
 
 class MediaBudget:
-    def __init__(self, path: str | os.PathLike[str] | None = None, monthly_eur: float = 150.0):
-        self.path = Path(path or _default_path()).expanduser()
+    def __init__(self, path=None, monthly_eur=150.0):
+        self.path = Path(path).expanduser() if path else _default_path()
         self.monthly_eur = float(monthly_eur)
+        parent_missing = not self.path.parent.exists()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(self.path.parent, 0o700)
-        except OSError:
-            pass
+        if parent_missing:
+            try: os.chmod(self.path.parent, 0o700)
+            except OSError: pass
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.path), timeout=30.0)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=30000")
-        return conn
+    def _connect(self):
+        for attempt in range(4):
+            conn = sqlite3.connect(str(self.path), timeout=30.0)
+            try:
+                conn.execute("PRAGMA busy_timeout=30000")
+                conn.execute("PRAGMA journal_mode=WAL")
+                return conn
+            except sqlite3.OperationalError:
+                conn.close()
+                if attempt == 3: raise
+                time.sleep(0.05 * (attempt + 1))
+        raise RuntimeError("unreachable")
 
-    def _init_db(self) -> None:
+    def _init_db(self):
         with self._connect() as conn:
-            conn.execute(
-                """CREATE TABLE IF NOT EXISTS media_usage (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    ts_utc TEXT NOT NULL, day_utc TEXT NOT NULL, month_utc TEXT NOT NULL,
-                    profile TEXT NOT NULL, platform TEXT NOT NULL, chat_id TEXT NOT NULL,
-                    user_id TEXT, feature TEXT NOT NULL, provider TEXT NOT NULL,
-                    model TEXT, units REAL NOT NULL, credits REAL NOT NULL,
-                    cost_eur REAL NOT NULL, status TEXT NOT NULL, token TEXT
-                )"""
-            )
+            conn.execute(_SCHEMA)
+            conn.execute("CREATE INDEX IF NOT EXISTS media_usage_month ON media_usage(month_utc, status)")
 
-    def month_spend_eur(self, month: str | None = None) -> float:
-        month = month or datetime.now(timezone.utc).strftime("%Y-%m")
+    @staticmethod
+    def _month(month=None): return month or _now().strftime("%Y-%m")
+
+    def month_spend_eur(self, month=None):
+        month = self._month(month); cutoff = _stamp(_now() - timedelta(minutes=15))
         with self._connect() as conn:
-            row = conn.execute(
-                "SELECT COALESCE(SUM(cost_eur), 0) FROM media_usage WHERE month_utc = ? AND status IN ('ok','fallback')",
-                (month,),
-            ).fetchone()
+            row = conn.execute("SELECT COALESCE(SUM(cost_eur),0) FROM media_usage WHERE month_utc=? AND status != 'refused_budget' AND NOT (status='pending' AND ts_utc < ?)", (month, cutoff)).fetchone()
         return float(row[0] or 0)
 
-    def budget_allows(self, estimated_eur: float) -> bool:
+    def budget_allows(self, estimated_eur):
         return self.month_spend_eur() + max(0.0, float(estimated_eur)) <= self.monthly_eur
 
-    def record_usage(self, **values: Any) -> None:
-        now = datetime.now(timezone.utc)
-        values = {
-            "ts_utc": now.isoformat(), "day_utc": now.strftime("%Y-%m-%d"),
-            "month_utc": now.strftime("%Y-%m"), "profile": os.getenv("HERMES_PROFILE", "default"),
-            "platform": "", "chat_id": "", "user_id": None, "feature": "audio",
-            "provider": "", "model": "", "units": 0, "credits": 0, "cost_eur": 0,
-            "status": "ok", "token": None, **values,
-        }
-        columns = ("ts_utc", "day_utc", "month_utc", "profile", "platform", "chat_id", "user_id",
-                   "feature", "provider", "model", "units", "credits", "cost_eur", "status", "token")
+    def reserve(self, *, estimated_eur, **values):
+        now = _now(); estimated = max(0.0, float(estimated_eur))
+        row = {"ts_utc": _stamp(now), "day_utc": now.strftime("%Y-%m-%d"), "month_utc": now.strftime("%Y-%m"), "profile": _profile_name(), "platform": "", "chat_id": None, "user_id": None, "feature": "audio", "provider": None, "model": None, "units": 0, "credits": 0, "cost_eur": estimated, "status": "pending", "token": None, "updated_utc": None, **values}
+        row["cost_eur"] = estimated
+        columns = tuple(row)
         with self._connect() as conn:
-            conn.execute(
-                f"INSERT INTO media_usage ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})",
-                tuple(values[c] for c in columns),
-            )
+            conn.execute("BEGIN IMMEDIATE")
+            spent = conn.execute("SELECT COALESCE(SUM(cost_eur),0) FROM media_usage WHERE month_utc=? AND status != 'refused_budget' AND NOT (status='pending' AND ts_utc < ?)", (row["month_utc"], _stamp(now - timedelta(minutes=15)))).fetchone()[0]
+            if float(spent or 0) + estimated > self.monthly_eur:
+                row["status"], row["cost_eur"] = "refused_budget", 0
+                allowed = False
+            else:
+                allowed = True
+            cur = conn.execute(f"INSERT INTO media_usage ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})", tuple(row[c] for c in columns))
+            return allowed, int(cur.lastrowid)
 
-    def report(self, month: str | None = None) -> list[tuple]:
-        month = month or datetime.now(timezone.utc).strftime("%Y-%m")
+    def update(self, row_id, **values):
+        values.setdefault("updated_utc", _stamp(_now()))
         with self._connect() as conn:
-            return conn.execute(
-                "SELECT day_utc, profile, user_id, feature, SUM(units), SUM(credits), SUM(cost_eur) "
-                "FROM media_usage WHERE month_utc=? GROUP BY day_utc, profile, user_id, feature "
-                "ORDER BY day_utc, profile, user_id, feature", (month,),
-            ).fetchall()
+            conn.execute(f"UPDATE media_usage SET {', '.join(f'{k}=?' for k in values)} WHERE id=?", (*values.values(), row_id))
 
+    def record_usage(self, **values):
+        now = _now()
+        row = {"ts_utc": _stamp(now), "day_utc": now.strftime("%Y-%m-%d"), "month_utc": now.strftime("%Y-%m"), "profile": _profile_name(), "platform": "", "chat_id": None, "user_id": None, "feature": "audio", "provider": None, "model": None, "units": 0, "credits": 0, "cost_eur": 0, "status": "ok", "token": None, "updated_utc": None, **values}
+        columns = tuple(row)
+        with self._connect() as conn:
+            cur = conn.execute(f"INSERT INTO media_usage ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})", tuple(row[c] for c in columns))
+            return int(cur.lastrowid)
 
-def record_usage(**values: Any) -> None:
-    MediaBudget(values.pop("ledger_path", None), values.pop("monthly_eur", 150)).record_usage(**values)
+    def report(self, month=None):
+        month = self._month(month); cutoff = _stamp(_now() - timedelta(minutes=15))
+        with self._connect() as conn:
+            return conn.execute("SELECT day_utc, profile, user_id, feature, SUM(units), SUM(credits), SUM(cost_eur) FROM media_usage WHERE month_utc=? AND status != 'refused_budget' AND NOT (status='pending' AND ts_utc < ?) GROUP BY day_utc, profile, user_id, feature ORDER BY day_utc, profile, user_id, feature", (month, cutoff)).fetchall()
 
-
-def month_spend_eur(month: str | None = None, *, ledger_path=None) -> float:
-    return MediaBudget(ledger_path).month_spend_eur(month)
-
-
-def budget_allows(estimated_eur: float, *, ledger_path=None, monthly_eur: float = 150) -> bool:
-    return MediaBudget(ledger_path, monthly_eur).budget_allows(estimated_eur)
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("report", nargs="?")
-    parser.add_argument("--month")
-    args = parser.parse_args()
-    for row in MediaBudget().report(args.month):
-        print("\t".join("" if v is None else str(v) for v in row))
-
-
-if __name__ == "__main__":
-    main()
+def record_usage(**values): return MediaBudget(values.pop("ledger_path", None), values.pop("monthly_eur", 150)).record_usage(**values)
+def month_spend_eur(month=None, *, ledger_path=None): return MediaBudget(ledger_path).month_spend_eur(month)
+def budget_allows(estimated_eur, *, ledger_path=None, monthly_eur=150): return MediaBudget(ledger_path, monthly_eur).budget_allows(estimated_eur)
+def _configured_ledger_path():
+    try:
+        from hermes_cli.config import load_config
+        value = ((load_config().get("media_budget") or {}).get("ledger_path") or "").strip()
+        if value: return Path(value).expanduser()
+    except Exception: pass
+    return _default_path()
+def main():
+    parser = argparse.ArgumentParser(); parser.add_argument("command", nargs="?", default="report"); parser.add_argument("--month"); parser.add_argument("--ledger"); args = parser.parse_args()
+    path = Path(args.ledger).expanduser() if args.ledger else _configured_ledger_path()
+    if not path.exists(): print(f"Registrul nu există: {path}"); raise SystemExit(1)
+    rows = MediaBudget(path).report(args.month)
+    print("zi\tprofil\tutilizator\tfuncție\tunități\tcredite\tcost_eur")
+    for row in rows: print("\t".join("" if v is None else str(v) for v in row))
+    print(f"TOTAL\t\t\t\t{sum(float(r[4] or 0) for r in rows)}\t{sum(float(r[5] or 0) for r in rows)}\t{sum(float(r[6] or 0) for r in rows)}")
+if __name__ == "__main__": main()

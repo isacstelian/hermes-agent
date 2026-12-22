@@ -17,10 +17,17 @@ class ListenButtonStore:
         self._init_db()
 
     def _connect(self):
-        conn = sqlite3.connect(str(self.path), timeout=30.0)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=30000")
-        return conn
+        for attempt in range(4):
+            conn = sqlite3.connect(str(self.path), timeout=30.0)
+            try:
+                conn.execute("PRAGMA busy_timeout=30000")
+                conn.execute("PRAGMA journal_mode=WAL")
+                return conn
+            except sqlite3.OperationalError:
+                conn.close()
+                if attempt == 3:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
 
     def _init_db(self):
         with self._connect() as conn:
@@ -60,4 +67,4 @@ class ListenButtonStore:
 
     def set_file_id(self, token, file_id):
         with self._connect() as conn:
-            conn.execute("UPDATE listen_buttons SET telegram_file_id=? WHERE token=?", (str(file_id), token))
+            conn.execute("UPDATE listen_buttons SET telegram_file_id=? WHERE token=?", (None if file_id is None else str(file_id), token))
