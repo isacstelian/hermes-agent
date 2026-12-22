@@ -139,8 +139,16 @@ def update_usage(path: str | Path | None, row_id: int, *, status: str, provider:
             values.append(float(credits))
         sql += " WHERE id=?"
         values.append(row_id)
-        conn.execute(sql, values)
-        conn.commit()
+        for attempt in range(4):
+            try:
+                conn.execute(sql, values)
+                conn.commit()
+                break
+            except sqlite3.OperationalError as exc:
+                conn.rollback()
+                if ("locked" not in str(exc).lower() and "busy" not in str(exc).lower()) or attempt == 3:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
     finally:
         conn.close()
 

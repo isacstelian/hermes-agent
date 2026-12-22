@@ -3520,6 +3520,35 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
         fallback_used = False
         active_row_id = None
         generation_ready = False
+        usage_update_failed = False
+
+        def _billed_chars(result: dict[str, Any], provider_name: str) -> int:
+            if provider_name != "elevenlabs":
+                return 0
+            try:
+                return max(0, int(result.get("billed_chars") or 0))
+            except (TypeError, ValueError):
+                return 0
+
+        def _cost_for_chars(char_count: int) -> tuple[float, float]:
+            credits_for_chars = char_count * credits_per_char
+            return credits_for_chars, credits_for_chars * eur_per_credit
+
+        async def _update_usage_safely(target_id: int, **kwargs: Any) -> bool:
+            for attempt in range(3):
+                try:
+                    await asyncio.to_thread(update_usage, budget_path, target_id, **kwargs)
+                    return True
+                except Exception as exc:
+                    if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
+                        logger.error("Telegram listen-button usage update failed", exc_info=True)
+                        return False
+                    if attempt == 2:
+                        logger.error("Telegram listen-button usage update remained locked", exc_info=True)
+                        return False
+                    await asyncio.sleep(0.05 * (attempt + 1))
+            return False
+
         try:
             allowed, row_id = await asyncio.to_thread(
                 reserve_usage, budget_path, monthly_eur=monthly, estimated_eur=estimate,
@@ -3541,8 +3570,11 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
             model = str((tts_cfg.get(provider) or {}).get("model_id") or (tts_cfg.get(provider) or {}).get("model") or "")
             if not result.get("success"):
                 fallback_used = True
-                await asyncio.to_thread(update_usage, budget_path, row_id, status="failed", provider=provider,
-                                        model=model, units=units, credits=credits, cost_eur=0.0)
+                billed_chars = _billed_chars(result, provider)
+                billed_credits, billed_cost = _cost_for_chars(billed_chars)
+                usage_update_failed = not await _update_usage_safely(
+                    row_id, status="failed", provider=provider, model=model,
+                    units=billed_chars, credits=billed_credits, cost_eur=billed_cost)
                 fallback = str(cfg.get("fallback_provider") or "").strip().lower()
                 if not fallback:
                     await self.send(chat_id, "Nu am putut genera audio-ul acum.", metadata=metadata)
@@ -3562,22 +3594,26 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
                     result = {"success": False, "error": "invalid fallback response"}
                 provider = fallback
                 model = str((tts_cfg.get(provider) or {}).get("model_id") or (tts_cfg.get(provider) or {}).get("model") or "")
-                await asyncio.to_thread(update_usage, budget_path, fallback_id,
-                                        status="fallback" if result.get("success") else "failed",
-                                        provider=provider, model=model, units=units, credits=0.0, cost_eur=0.0)
+                usage_update_failed = not await _update_usage_safely(
+                    fallback_id, status="fallback" if result.get("success") else "failed",
+                    provider=provider, model=model, units=0, credits=0.0, cost_eur=0.0)
             if not result.get("success"):
                 await self.send(chat_id, "Nu am putut genera audio-ul acum.", metadata=metadata)
                 return
             files = [str(p) for p in (result.get("file_paths") or [result.get("file_path")]) if p]
             if not files:
-                await asyncio.to_thread(update_usage, budget_path, row_id, status="failed", provider=provider,
-                                        model=model, units=units, credits=credits, cost_eur=0.0)
+                billed_chars = _billed_chars(result, provider)
+                billed_credits, billed_cost = _cost_for_chars(billed_chars)
+                usage_update_failed = not await _update_usage_safely(
+                    active_row_id, status="failed", provider=provider, model=model,
+                    units=billed_chars, credits=billed_credits, cost_eur=billed_cost)
                 await self.send(chat_id, "Nu am putut genera audio-ul acum.", metadata=metadata)
                 return
-            await asyncio.to_thread(update_usage, budget_path, active_row_id,
-                                    status="fallback" if fallback_used else "ok", provider=provider,
-                                    model=model, units=units, credits=credits,
-                                    cost_eur=0.0 if provider == "edge" else estimate)
+            billed_chars = _billed_chars(result, provider)
+            billed_credits, billed_cost = _cost_for_chars(billed_chars)
+            usage_update_failed = not await _update_usage_safely(
+                active_row_id, status="fallback" if fallback_used else "ok", provider=provider,
+                model=model, units=billed_chars, credits=billed_credits, cost_eur=billed_cost)
             generation_ready = True
             first_file_id = None
             for audio_path in files:
@@ -3590,7 +3626,7 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
                 await asyncio.to_thread(self._listen_store().set_file_id, token, first_file_id)
         except Exception:
             logger.warning("Telegram listen-button generation failed", exc_info=True)
-            if row_id is not None and not generation_ready:
+            if row_id is not None and not generation_ready and not usage_update_failed:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(update_usage, budget_path, row_id, status="failed", cost_eur=0.0)
             await self.send(chat_id, "Nu am putut genera audio-ul acum.", metadata=metadata)

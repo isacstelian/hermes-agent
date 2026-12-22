@@ -10,7 +10,7 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS listen_button (
  token TEXT PRIMARY KEY, chat_id TEXT NOT NULL, thread_id TEXT, message_id TEXT,
  text TEXT NOT NULL, created_at REAL NOT NULL, telegram_file_id TEXT,
- in_progress INTEGER NOT NULL DEFAULT 0
+ in_progress INTEGER NOT NULL DEFAULT 0, claimed_at REAL
 )
 """
 
@@ -19,7 +19,23 @@ class ListenButtonStore:
         self.path = Path(path).expanduser()
         self.path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         conn = self._connect()
-        conn.close()
+        try:
+            conn.execute(_SCHEMA)
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(listen_button)")}
+            if "claimed_at" not in columns:
+                try:
+                    conn.execute("ALTER TABLE listen_button ADD COLUMN claimed_at REAL")
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column name" not in str(exc).lower():
+                        raise
+            conn.execute("UPDATE listen_button SET claimed_at=created_at WHERE in_progress=1 AND claimed_at IS NULL")
+            conn.execute("DELETE FROM listen_button WHERE created_at < ?", (time.time() - 30 * 86400,))
+            conn.execute(
+                "UPDATE listen_button SET in_progress=0, claimed_at=NULL "
+                "WHERE in_progress=1 AND claimed_at < ?", (time.time() - 10 * 60,))
+            conn.commit()
+        finally:
+            conn.close()
 
     def _connect(self):
         conn = sqlite3.connect(self.path, timeout=30.0)
@@ -33,10 +49,6 @@ class ListenButtonStore:
                     conn.close()
                     raise
                 time.sleep(0.01 * (attempt + 1))
-        conn.execute(_SCHEMA)
-        conn.execute("DELETE FROM listen_button WHERE created_at < ?", (time.time() - 30 * 86400,))
-        conn.execute("UPDATE listen_button SET in_progress=0 WHERE in_progress=1 AND created_at < ?", (time.time() - 10 * 60,))
-        conn.commit()
         return conn
 
     def create(self, chat_id: str, thread_id: str | None, message_id: str | None, text: str) -> str:
@@ -67,18 +79,20 @@ class ListenButtonStore:
     def claim(self, token: str) -> bool:
         conn = self._connect()
         try:
-            cur = conn.execute("UPDATE listen_button SET in_progress=1 WHERE token=? AND in_progress=0", (token,)); conn.commit()
+            cur = conn.execute("UPDATE listen_button SET in_progress=1, claimed_at=? WHERE token=? AND in_progress=0",
+                               (time.time(), token)); conn.commit()
             return cur.rowcount == 1
         finally: conn.close()
 
     def release(self, token: str) -> None:
         conn = self._connect()
         try:
-            conn.execute("UPDATE listen_button SET in_progress=0 WHERE token=?", (token,)); conn.commit()
+            conn.execute("UPDATE listen_button SET in_progress=0, claimed_at=NULL WHERE token=?", (token,)); conn.commit()
         finally: conn.close()
 
     def set_file_id(self, token: str, file_id: str) -> None:
         conn = self._connect()
         try:
-            conn.execute("UPDATE listen_button SET telegram_file_id=?,in_progress=0 WHERE token=?", (str(file_id), token)); conn.commit()
+            conn.execute("UPDATE listen_button SET telegram_file_id=?,in_progress=0,claimed_at=NULL WHERE token=?",
+                         (str(file_id), token)); conn.commit()
         finally: conn.close()
