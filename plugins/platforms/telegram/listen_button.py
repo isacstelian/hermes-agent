@@ -17,8 +17,7 @@ CREATE TABLE IF NOT EXISTS listen_button (
 class ListenButtonStore:
     def __init__(self, path: str | Path):
         self.path = Path(path).expanduser()
-        if not self.path.parent.exists():
-            self.path.parent.mkdir(parents=True, mode=0o700)
+        self.path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         conn = self._connect()
         conn.close()
 
