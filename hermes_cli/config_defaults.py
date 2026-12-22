@@ -1061,6 +1061,11 @@ DEFAULT_CONFIG = {
     # 15000, MiniMax 10000, ElevenLabs 5k-40k model-aware, Gemini 32000, Edge 5000, Mistral 4000,
     # NeuTTS/KittenTTS 2000).
     "tts": TTS_DEFAULTS,
+    "media_budget": {
+        "ledger_path": "",
+        "monthly_eur": 150,
+        "audio": {"credits_per_char": 0.25, "eur_per_credit": 0.000145},
+    },
 
     "stt": STT_DEFAULTS,
 

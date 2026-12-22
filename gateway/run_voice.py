@@ -31,6 +31,16 @@ _OFF_SET, _ON_SET = "_auto_tts_disabled_chats", "_auto_tts_enabled_chats"
 _VOICE_MODES = {"off", "voice_only", "all"}
 
 
+def _owner_tts_config(owner_profile: Optional[str]) -> dict:
+    from hermes_cli.config import load_config
+    if not isinstance(owner_profile, str):
+        return load_config().get("tts") or {}
+    from gateway.run import _profile_runtime_scope
+    from hermes_cli.profiles import get_profile_dir
+    with _profile_runtime_scope(get_profile_dir(owner_profile), hydrate_secrets=False):
+        return load_config().get("tts") or {}
+
+
 def _is_platform_name(segment: str) -> bool:
     try:
         Platform(segment)
@@ -446,10 +456,18 @@ class GatewayVoiceMixin:
         # so an owner-side synthesis would be a paid provider call nobody hears.
         if event.source.platform == Platform.LOCAL:
             return False
+        adapter = self._delivery_adapter_for(event.source)
+        if event.source.platform == Platform.TELEGRAM:
+            try:
+                cfg = _owner_tts_config(getattr(adapter, "_owner_profile", None))
+                listen = cfg.get("listen_button") or {}
+                if bool(listen.get("enabled")) and bool(listen.get("disable_auto_tts", True)):
+                    return False
+            except Exception:
+                logger.debug("Failed to load Telegram listen-button settings", exc_info=True)
         chat_id = event.source.chat_id
         voice_mode = self._voice_mode.get(self._voice_key_for_source(event.source))
         is_voice_input = event.message_type == MessageType.VOICE
-        adapter = self._delivery_adapter_for(event.source)
         adapter_auto_tts = False
         adapter_auto_tts_mode = "all"
         with suppress(Exception):  # adapters without the probe read as False

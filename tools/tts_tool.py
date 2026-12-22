@@ -19,6 +19,7 @@ import os
 import re
 import tempfile
 import uuid
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Callable, Dict, Any, List, Optional
 
@@ -110,6 +111,7 @@ def _check_piper_available() -> bool: return _package_installed("piper")
 
 # --- Defaults / config ---
 DEFAULT_PROVIDER = "edge"
+_TTS_PROVIDER_OVERRIDE: ContextVar[str | None] = ContextVar("tts_provider_override", default=None)
 
 
 def _default_output_dir() -> str:
@@ -124,7 +126,12 @@ def _load_tts_config() -> dict[str, Any]:
     """Return the ``tts`` config section ({} when unavailable)."""
     try:
         from hermes_cli.config import load_config
-        return load_config().get("tts") or {}
+        config = load_config().get("tts") or {}
+        override = _TTS_PROVIDER_OVERRIDE.get()
+        if override:
+            config = copy.deepcopy(config)
+            config["provider"] = override
+        return config
     except ImportError:
         logger.debug("hermes_cli.config not available, using default TTS config")
     except Exception as e:
@@ -551,6 +558,15 @@ def text_to_speech_tool(
         for artifact in generated_artifacts:
             if os.path.abspath(artifact) not in final_absolute:
                 _remove_quietly(artifact)
+
+
+def text_to_speech_with_provider(text: str, *, provider: str, output_path: Optional[str] = None) -> str:
+    """Internal fallback entry point used by delivery surfaces without changing the model tool schema."""
+    token = _TTS_PROVIDER_OVERRIDE.set(provider)
+    try:
+        return text_to_speech_tool(text=text, output_path=output_path)
+    finally:
+        _TTS_PROVIDER_OVERRIDE.reset(token)
 
 
 # --- check_fn ---

@@ -17,11 +17,13 @@ from datetime import datetime, timezone, UTC
 from weakref import WeakValueDictionary
 from typing import Any, Awaitable, Callable, Dict, Iterator, List, Optional, Set
 from hermes_cli import setup_platforms
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
 from agent.deadline import run_bounded_async
 from agent.ssl_verify import platform_ssl_context
+from hermes_constants import get_hermes_home
 from gateway.platforms._shared import (
     decode_json_list_literal as _decode_json_list_literal,
     extra_or_secret as _extra_or_secret, get_scoped_secret as _get_scoped_secret,
@@ -3241,7 +3243,7 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
 
     async def _send_chunk_with_retries(
         self, chat_id: str, chunk: str, index: int, reply_to: Optional[str], metadata: Optional[dict[str, Any]],
-        thread_id: Optional[str], used_thread_fallback: bool, error_types: tuple):
+        thread_id: Optional[str], used_thread_fallback: bool, error_types: tuple, last_index: Optional[int] = None):
         """Deliver one chunk: routing, up to 3 attempts, thread-not-found / deleted-anchor / flood handling.
 
         Returns ``(msg, used_thread_fallback)`` on success or a ``SendResult`` to return verbatim (fail-loud DM-topic
@@ -3262,8 +3264,14 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
                 send_kwargs = {
                     "chat_id": normalize_telegram_chat_id(chat_id), "reply_to_message_id": reply_to_id, **thread_kwargs,
                     **self._link_preview_kwargs(), **self._notification_kwargs(metadata)}
-                if index == 0 and (markup := _build_inline_keyboard((metadata or {}).get("telegram_inline_keyboard"))) is not None:
-                    send_kwargs["reply_markup"] = markup
+                generic_markup = _build_inline_keyboard((metadata or {}).get("telegram_inline_keyboard")) if index == 0 else None
+                listen_token = None
+                if metadata and metadata.get("telegram_listen_button") and (last_index is None or index == last_index):
+                    listen_token = self._listen_prepare_token(chat_id, thread_id, chunk, metadata)
+                if generic_markup is not None:
+                    send_kwargs["reply_markup"] = generic_markup
+                elif listen_token:
+                    send_kwargs["reply_markup"] = self._listen_markup(listen_token)
                 return await self._send_chunk_markdown_or_plain(chunk, send_kwargs), used_thread_fallback
             except _NetErr as send_err:
                 # BadRequest subclasses NetworkError in PTB but is permanent; handle specific cases.
@@ -3379,6 +3387,149 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
             tracked.add(task)
             task.add_done_callback(tracked.discard)
 
+    def _tts_config(self) -> dict[str, Any]:
+        try:
+            from hermes_cli.config import load_config
+            return load_config().get("tts") or {}
+        except Exception:
+            return {}
+
+    def _listen_button_config(self) -> dict[str, Any]:
+        return self._tts_config().get("listen_button") or {}
+
+    def _listen_enabled(self) -> bool:
+        return bool(self._listen_button_config().get("enabled", False))
+
+    def _listen_store(self):
+        store = getattr(self, "_listen_button_store", None)
+        if store is None:
+            from plugins.platforms.telegram.listen_button import ListenButtonStore
+            store = self._listen_button_store = ListenButtonStore(Path(get_hermes_home()) / "listen_button.sqlite")
+        return store
+
+    def _media_budget_config(self) -> tuple[Path, float, float, float]:
+        try:
+            from hermes_cli.config import load_config
+            cfg = load_config().get("media_budget") or {}
+        except Exception:
+            cfg = {}
+        path = str(cfg.get("ledger_path") or "")
+        if not path:
+            path = str(Path(get_hermes_home()).parent / "shared" / "media-usage.sqlite")
+        audio = cfg.get("audio") or {}
+        return Path(path), float(cfg.get("monthly_eur", 150)), float(audio.get("credits_per_char", 0.25)), float(audio.get("eur_per_credit", 0.000145))
+
+    def _listen_prepare_token(self, chat_id: str, thread_id: Any, text: str, metadata: dict[str, Any]) -> str | None:
+        if not self._listen_enabled() or not metadata.get("telegram_listen_button"):
+            return None
+        token = metadata.get("_telegram_listen_token")
+        if token:
+            return str(token)
+        token = self._listen_store().create(chat_id, thread_id, None, str(metadata.get("telegram_listen_text") or text))
+        metadata["_telegram_listen_token"] = token
+        return token
+
+    def _listen_markup(self, token: str):
+        label = str(self._listen_button_config().get("label") or "🔊 Ascultă")
+        return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=f"la:{token}")]])
+
+    async def _handle_listen_callback(self, query, data: str, cb: dict[str, Any]) -> None:
+        if not await self._callback_authorized(query, cb, _unauthorized()):
+            return
+        token = data[3:].strip()
+        if not token:
+            return await answer_callback(query, "Date invalide.")
+        row = self._listen_store().get(token)
+        if not row or str(row[1]) != str(getattr(query.message, "chat_id", "")):
+            return
+        _token, chat_id, thread_id, message_id, text, _created, file_id, _busy = row
+        if _busy and not file_id:
+            return await answer_callback(query, "Audio-ul e în lucru")
+        await answer_callback(query, "Pregătesc audio…")
+        metadata = {"thread_id": thread_id} if thread_id is not None else None
+        if file_id:
+            await self._send_listen_file_id(chat_id, file_id, message_id, metadata)
+            return
+        if not self._listen_store().claim(token):
+            return await answer_callback(query, "Audio-ul e în lucru")
+        path = None
+        status = "failed"
+        provider = ""
+        model = ""
+        try:
+            from gateway.media_budget import budget_allows, month_spend_eur, record_usage
+            from gateway.platforms.base import BasePlatformAdapter
+            cfg = self._listen_button_config()
+            tts_cfg = self._tts_config()
+            budget_path, monthly, credits_per_char, eur_per_credit = self._media_budget_config()
+            estimate = len(text) * credits_per_char * eur_per_credit
+            if not budget_allows(budget_path, estimate, monthly):
+                status = "refused_budget"
+                record_usage(budget_path, profile=getattr(self, "_owner_profile", None) or "default", platform="telegram", chat_id=chat_id,
+                             user_id=str(getattr(query.from_user, "id", "")), feature="audio", provider="", model="", units=len(text),
+                             credits=len(text) * credits_per_char, cost_eur=estimate, status="refused_budget", token=token)
+                await self.send(chat_id, "Audio-ul nu se mai poate genera luna aceasta: s-a atins plafonul lunar.", metadata=metadata)
+                return
+            from speech.synthesis.text_normalize import _strip_markdown_for_tts
+            clean = BasePlatformAdapter.strip_media_directives_for_display(_strip_markdown_for_tts(text)).strip()
+            from tools.tts_tool import text_to_speech_tool, text_to_speech_with_provider
+            from gateway.platforms.base import build_auto_tts_output_path
+            path = build_auto_tts_output_path(Platform.TELEGRAM)
+            raw = await asyncio.to_thread(text_to_speech_tool, text=clean, output_path=path)
+            try:
+                result = json.loads(raw)
+            except (TypeError, json.JSONDecodeError):
+                result = {"success": False, "error": "invalid TTS response"}
+            if not result.get("success"):
+                fallback = str(cfg.get("fallback_provider") or "").strip().lower()
+                if fallback:
+                    raw = await asyncio.to_thread(text_to_speech_with_provider, clean, provider=fallback, output_path=path)
+                    try: result = json.loads(raw)
+                    except (TypeError, json.JSONDecodeError): result = {"success": False, "error": "invalid fallback response"}
+                    status = "fallback"
+            if not result.get("success"):
+                await self.send(chat_id, "Nu am putut genera audio-ul acum.", metadata=metadata)
+                return
+            provider = str(result.get("provider") or tts_cfg.get("provider") or "")
+            model = str((tts_cfg.get(provider) or {}).get("model_id") or (tts_cfg.get(provider) or {}).get("model") or "")
+            files = result.get("file_paths") or [result.get("file_path")]
+            files = [str(p) for p in files if p]
+            if not files:
+                await self.send(chat_id, "Nu am putut genera audio-ul acum.", metadata=metadata)
+                return
+            sent = await self.send_voice(chat_id, files[0], reply_to=message_id, metadata=metadata, is_voice=True)
+            if not sent.success:
+                await self.send(chat_id, "Nu am putut genera audio-ul acum.", metadata=metadata)
+                return
+            new_file_id = ((sent.raw_response or {}).get("file_id") if isinstance(sent.raw_response, dict) else None)
+            if new_file_id:
+                self._listen_store().set_file_id(token, new_file_id)
+            else:
+                self._listen_store().release(token)
+            status = "fallback" if status == "fallback" else "ok"
+        except Exception:
+            logger.warning("Telegram listen-button generation failed", exc_info=True)
+            await self.send(chat_id, "Nu am putut genera audio-ul acum.", metadata=metadata)
+        finally:
+            if path:
+                with contextlib.suppress(OSError): os.unlink(path)
+            try:
+                from gateway.media_budget import record_usage
+                budget_path, _monthly, credits_per_char, eur_per_credit = self._media_budget_config()
+                if status in {"ok", "fallback", "failed"}:
+                    record_usage(budget_path, profile=getattr(self, "_owner_profile", None) or "default", platform="telegram", chat_id=chat_id,
+                                 user_id=str(getattr(query.from_user, "id", "")), feature="audio", provider=provider, model=model,
+                                 units=len(text), credits=len(text) * credits_per_char,
+                                 cost_eur=len(text) * credits_per_char * eur_per_credit, status=status, token=token)
+            except Exception:
+                logger.warning("Telegram media usage ledger write failed", exc_info=True)
+
+    async def _send_listen_file_id(self, chat_id: str, file_id: str, reply_to: str | None, metadata: dict | None) -> None:
+        kwargs = {"chat_id": normalize_telegram_chat_id(chat_id), "voice": file_id, "reply_to_message_id": int(reply_to) if reply_to else None}
+        if metadata and metadata.get("thread_id") is not None:
+            kwargs["message_thread_id"] = int(metadata["thread_id"])
+        await self._bot.send_voice(**kwargs)
+
     @guarded_send
     async def send(
         self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None) -> SendResult:
@@ -3434,12 +3585,18 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
             rich_result = await send_rich_parts(self, chat_id, content, reply_to, metadata)
             if rich_result is not None:
                 if rich_result.success:
+                    if metadata and metadata.get("telegram_listen_button") and rich_result.message_id:
+                        with contextlib.suppress(Exception):
+                            await self._attach_listen_button_after_edit(chat_id, rich_result.message_id, content, metadata)
                     await self._retrigger_typing(chat_id, metadata)
                 return rich_result
             # Entities cut by a split are closed and reopened; the (N/M) markers come back MarkdownV2-escaped.
             chunks = split_formatted_mdv2(self.format_message(content), self.MAX_MESSAGE_LENGTH, self.truncate_message, utf16_len)
             if as_file := await hand_off_split(self, chat_id, content, len(chunks), reply_to=reply_to, metadata=metadata):
                 return as_file  # a refused rich send re-split past the cap: one file instead (#152012)
+            if metadata and metadata.get("telegram_listen_button"):
+                metadata = dict(metadata)
+                metadata["telegram_listen_text"] = content
             return await self._send_chunks(chat_id, chunks, delivered, reply_to, metadata, error_types)
         except Exception as e:
             classified = classify_send_exception(self, e)
@@ -3455,13 +3612,16 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
         reply_to = split_reply_anchor(self, chat_id, reply_to, metadata, prior + len(chunks))
         for chunk in chunks:
             outcome = await self._send_chunk_with_retries(
-                chat_id, chunk, len(delivered), reply_to, metadata, thread_id, used_thread_fallback, error_types)
+                chat_id, chunk, len(delivered), reply_to, metadata, thread_id, used_thread_fallback, error_types,
+                last_index=prior + len(chunks) - 1)
             if isinstance(outcome, SendResult):
                 # Every SendResult returned here is a DEFINITE non-delivery (flood cap, DM-topic refusal);
                 # ambiguous timeouts raise instead, so the remainder is safe to resume from.
                 return self._with_partial_send(outcome, chunks[len(delivered) - prior:], delivered)
             msg, used_thread_fallback = outcome
             delivered.append(str(msg.message_id))
+            if metadata and metadata.get("_telegram_listen_token"):
+                self._listen_store().set_message_id(metadata["_telegram_listen_token"], str(msg.message_id))
             # Telegram echoes no body in ``reply_to_message``: a later quote-reply resolves only here.
             await self._record_sent_text(chat_id, msg.message_id, quotable_text(chunk, mdv2=True))
         await self._retrigger_typing(chat_id, metadata)
@@ -3549,6 +3709,16 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
             # The finalized text is what the user sees and quotes: keep it resolvable (#147287).
             await self._record_sent_text(chat_id, message_id, quotable_text(content))
 
+    async def _attach_listen_button_after_edit(self, chat_id: str, message_id: str, content: str, metadata: dict | None) -> None:
+        if not metadata or not metadata.get("telegram_listen_button") or not self._listen_enabled() or not self._bot:
+            return
+        token = self._listen_prepare_token(chat_id, (metadata or {}).get("thread_id"), content, metadata)
+        if not token:
+            return
+        await self._bot.edit_message_reply_markup(
+            chat_id=normalize_telegram_chat_id(chat_id), message_id=int(message_id), reply_markup=self._listen_markup(token))
+        self._listen_store().set_message_id(token, str(message_id))
+
     async def edit_message(
         self, chat_id: str, message_id: str, content: str, *, finalize: bool = False, metadata: Optional[dict[str, Any]] = None,
    ) -> SendResult:
@@ -3589,6 +3759,9 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
         if finalize:
             rich_result = await edit_rich_parts(self, chat_id, message_id, content, metadata)
             if rich_result is not None:
+                if getattr(rich_result, "success", False):
+                    with contextlib.suppress(Exception):
+                        await self._attach_listen_button_after_edit(chat_id, message_id, content, metadata)
                 return rich_result
         # Pre-flight: if content already exceeds the limit, split-and-deliver without round-tripping a
         # doomed edit. During streaming (finalize=False) we truncate instead of splitting — splitting
@@ -3601,7 +3774,13 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
             self._last_overflow_preview.pop(_preview_key, None)  # the final edit always delivers full content
         if utf16_len(content) > self.MAX_MESSAGE_LENGTH:
             if finalize:
-                return await self._edit_overflow_split(chat_id, message_id, content, finalize=finalize, metadata=metadata)
+                result = await self._edit_overflow_split(chat_id, message_id, content, finalize=finalize, metadata=metadata)
+                if result.success:
+                    raw = result.raw_response if isinstance(result.raw_response, dict) else {}
+                    last_id = (raw.get("message_ids") or [result.message_id])[-1]
+                    with contextlib.suppress(Exception):
+                        await self._attach_listen_button_after_edit(chat_id, last_id, content, metadata)
+                return result
             content = self._truncate_stream_overflow_preview(content)
             _saturated_preview = True
             # Saturated-preview dedup: past the cap every progressive edit truncates to the same text;
@@ -3619,17 +3798,29 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
         try:
             await self._edit_markdown_or_plain(chat_id, message_id, formatted, plain, warn)
             await self._after_legacy_edit(chat_id, message_id, content, plain, finalize, _saturated_preview)
+            if finalize:
+                with contextlib.suppress(Exception):
+                    await self._attach_listen_button_after_edit(chat_id, message_id, content, metadata)
             return SendResult(success=True, message_id=message_id)
         except Exception as e:
             err_str = str(e).lower()
             if "not modified" in err_str:
+                if finalize:
+                    with contextlib.suppress(Exception):
+                        await self._attach_listen_button_after_edit(chat_id, message_id, content, metadata)
                 return SendResult(success=True, message_id=message_id)
             # Reactive split: MarkdownV2 escapes can inflate the payload past the limit even when raw text fit.
             if "message_too_long" in err_str or "too long" in err_str:
                 logger.debug(
                     "[%s] edit_message overflow (%d UTF-16 > %d), splitting", self.name, utf16_len(content), self.MAX_MESSAGE_LENGTH)
                 if finalize:
-                    return await self._edit_overflow_split(chat_id, message_id, content, finalize=finalize, metadata=metadata)
+                    result = await self._edit_overflow_split(chat_id, message_id, content, finalize=finalize, metadata=metadata)
+                    if result.success:
+                        raw = result.raw_response if isinstance(result.raw_response, dict) else {}
+                        last_id = (raw.get("message_ids") or [result.message_id])[-1]
+                        with contextlib.suppress(Exception):
+                            await self._attach_listen_button_after_edit(chat_id, last_id, content, metadata)
+                    return result
                 # Mid-stream: truncate and retry instead of splitting (saturated-preview dedup as above).
                 # See #48648.
                 truncated = self._truncate_stream_overflow_preview(content)
@@ -3653,6 +3844,9 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
                 try:
                     await self._edit_markdown_or_plain(chat_id, message_id, formatted, plain, warn)
                     await self._after_legacy_edit(chat_id, message_id, content, plain, finalize, _saturated_preview)
+                    if finalize:
+                        with contextlib.suppress(Exception):
+                            await self._attach_listen_button_after_edit(chat_id, message_id, content, metadata)
                     return SendResult(success=True, message_id=message_id)
                 except Exception as retry_err:
                     safe_retry_error = _redact_telegram_error_text(retry_err)
@@ -4353,6 +4547,9 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
                             extra=self.config.extra)):
                         await handler(query, data, chat_id)
                 return
+        if data.startswith("la:"):
+            await self._handle_listen_callback(query, data, cb)
+            return
         for prefix, handler in (
             ("gt:", self._handle_gmail_triage_callback), ("ea:", self._handle_exec_approval_callback),
             ("sc:", self._handle_slash_confirm_callback), ("cl:", self._handle_clarify_callback),
@@ -4875,7 +5072,8 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
                 else:  # formats Telegram can't play natively (.wav, .flac, ...)
                     return await self.send_document(
                         chat_id=chat_id, file_path=audio_path, caption=caption, reply_to=reply_to, metadata=metadata)
-            return SendResult(success=True, message_id=str(msg.message_id))
+            file_id = getattr(getattr(msg, "voice", None), "file_id", None) or getattr(msg, "file_id", None)
+            return SendResult(success=True, message_id=str(msg.message_id), raw_response={"file_id": file_id} if file_id else {})
         except Exception as e:  # health: allow BLE001 -- SDK boundary reports a sanitized error; traceback URLs can carry bot tokens
             if retrying:
                 raise
