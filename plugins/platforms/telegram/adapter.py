@@ -847,6 +847,9 @@ class TelegramAdapter(BasePlatformAdapter):
             self.config.extra.get("status_offline", "Offline")
         )
         # DM Topics config from extra.dm_topics
+        # Messages sent while the gateway was off are answered on boot (Telegram holds them up to 24 h);
+        # extra.drop_pending_on_cold_boot: true discards them. A watcher reconnect always keeps them.
+        self._drop_pending_on_cold_boot: bool = self._coerce_bool_extra("drop_pending_on_cold_boot", False)
         self._dm_topics_config: List[Dict[str, Any]] = self.config.extra.get("dm_topics", [])
         # Precomputed chat_ids that have DM topics configured (for O(1) root-DM ignore check)
         self._dm_topic_chat_ids: Set[str] = {
@@ -2865,6 +2868,16 @@ class TelegramAdapter(BasePlatformAdapter):
         self._background_tasks.add(self._polling_error_task)
         self._polling_error_task.add_done_callback(self._background_tasks.discard)
 
+    def _cold_boot_drop_pending(self, is_reconnect: bool) -> bool:
+        """Whether this connection asks Telegram to discard its queued updates; logged on every cold boot."""
+        if is_reconnect:
+            return False
+        logger.info(
+            "[%s] Cold boot: %s Telegram updates queued while offline (extra.drop_pending_on_cold_boot)",
+            self.name, "dropping" if self._drop_pending_on_cold_boot else "preserving",
+        )
+        return self._drop_pending_on_cold_boot
+
     async def _delete_webhook_best_effort(
         self, *, require_success: bool = False
     ) -> bool:
@@ -3695,19 +3708,15 @@ class TelegramAdapter(BasePlatformAdapter):
             expected_generation = self._polling_generation + 1
             if not app:
                 raise RuntimeError("Telegram application was torn down during conflict reconnect")
-            # drop_pending_updates=True tells Telegram to terminate any
-            # other active getUpdates sessions for this bot token.  The
-            # competing session is either a zombie from the previous
-            # gateway process (whose long-poll hasn't expired server-side
-            # yet) or our own previous retry's still-expiring session.
-            # Without this, each retry starts a new getUpdates session
-            # that immediately gets 409'd by the previous one, creating
-            # the very conflict we are trying to recover from (#75017).
+            # Keep the server-side queue: drop_pending_updates only empties
+            # it (PTB calls deleteWebhook either way), so True discarded every
+            # message sent during the conflict. The self-perpetuating 409 loop
+            # of #75017 is stopped by _disarm_ptb_retry_loop.
             self._polling_conflict_recovery_generation = expected_generation
             try:
                 await self._start_polling_once(
                     app,
-                    drop_pending_updates=True,
+                    drop_pending_updates=False,
                     error_callback=self._polling_error_callback_ref,
                 )
                 logger.info(
@@ -4965,11 +4974,7 @@ class TelegramAdapter(BasePlatformAdapter):
                     webhook_url=webhook_url,
                     secret_token=webhook_secret,
                     allowed_updates=Update.ALL_TYPES,
-                    # Webhooks are push-based — Telegram does not hold a
-                    # server-side getUpdates queue, so this flag is a no-op
-                    # in practice. Mirror the polling path's reconnect
-                    # semantics for consistency.
-                    drop_pending_updates=not is_reconnect,
+                    drop_pending_updates=self._cold_boot_drop_pending(is_reconnect),
                 )
                 self._webhook_mode = True
                 self._polling_progress_accepting = False
@@ -5023,10 +5028,7 @@ class TelegramAdapter(BasePlatformAdapter):
                 self._polling_error_callback_ref = _polling_error_callback
 
                 polling_started = await self._start_polling_resilient(
-                    # On a cold first boot drop the stale Bot API queue; on a
-                    # watcher reconnect after an outage preserve it so messages
-                    # sent while the bot was offline are delivered (#46621).
-                    drop_pending_updates=not is_reconnect,
+                    drop_pending_updates=self._cold_boot_drop_pending(is_reconnect),
                     error_callback=_polling_error_callback,
                     require_progress=not is_reconnect,
                 )
