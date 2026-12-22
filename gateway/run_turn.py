@@ -1098,6 +1098,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         )
         if _stts_adapter is None or not _is_voice_input or not _stts_adapter._should_auto_tts_for_chat(source.chat_id):
             return
+        if (callable(getattr(_stts_adapter, "_listen_enabled", None))
+                and _stts_adapter._listen_enabled()
+                and _stts_adapter._listen_button_config().get("disable_auto_tts", True)):
+            return
         try:
             from gateway.streaming_tts_consumer import StreamingTTSConsumer
             from tools.tts_tool import _load_tts_config
