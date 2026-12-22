@@ -193,14 +193,85 @@ def test_the_cap_counts_earlier_images(tool):
     assert [r["status"] for r in _rows(tool._test_state)] == ["ok", "refused_budget"]
 
 
-def test_a_failed_call_is_recorded_as_failed_with_no_cost(tool):
+class _HttpError(Exception):
+    def __init__(self, status_code):
+        super().__init__(f"HTTP {status_code}")
+        self.status_code = status_code
+
+
+def test_a_job_fal_refused_is_recorded_as_failed_with_no_cost(tool):
     _budget(tool._test_state)
-    tool._test_state["error"] = RuntimeError("fal 500")
+    tool._test_state["error"] = _HttpError(422)
     out = json.loads(tool.image_generate_tool(prompt="x"))
     assert out["success"] is False
     [row] = _rows(tool._test_state)
     assert row["status"] == "failed"
     assert row["cost_eur"] == 0
+
+
+@pytest.mark.parametrize("error", [_HttpError(502), ConnectionError("network down"), TimeoutError()])
+def test_a_job_fal_accepted_but_we_could_not_read_keeps_its_cost(tool, error):
+    _budget(tool._test_state)
+    tool._test_state["error"] = error
+    out = json.loads(tool.image_generate_tool(prompt="x"))
+    assert out["success"] is False
+    [row] = _rows(tool._test_state)
+    assert row["status"] == "failed"
+    assert row["units"] == 1
+    assert row["cost_eur"] == pytest.approx(0.045)
+
+
+def test_a_failed_submit_costs_nothing(tool, monkeypatch):
+    _budget(tool._test_state)
+
+    def refused(endpoint, arguments):
+        raise ConnectionError("fal unreachable")
+
+    monkeypatch.setattr(tool, "_submit_fal_request", refused)
+    out = json.loads(tool.image_generate_tool(prompt="x"))
+    assert out["success"] is False
+    [row] = _rows(tool._test_state)
+    assert row["status"] == "failed"
+    assert row["cost_eur"] == 0
+
+
+def test_several_images_are_reserved_and_charged_each(tool):
+    _budget(tool._test_state, monthly_eur=0.1)
+    tool._test_state["result"] = {"images": [
+        {"url": "https://fal.example/1.png"}, {"url": "https://fal.example/2.png"},
+    ]}
+    out = json.loads(tool.image_generate_tool(prompt="x", num_images=2))
+    assert out["success"] is True
+    assert tool._test_state["calls"][0][1]["num_images"] == 2
+    [row] = _rows(tool._test_state)
+    assert row["units"] == 2
+    assert row["cost_eur"] == pytest.approx(0.09)
+    # 0.09 spent; three more images (0.135) would pass 0.1, so fal is not called.
+    out = json.loads(tool.image_generate_tool(prompt="x", num_images=3))
+    assert out["error_type"] == "budget_refused"
+    assert len(tool._test_state["calls"]) == 1
+
+
+def test_a_ledger_that_cannot_be_updated_still_delivers_the_image(tool, monkeypatch):
+    from gateway.media_budget import MediaBudget
+
+    _budget(tool._test_state)
+
+    def locked(self, row_id, **values):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(MediaBudget, "update", locked)
+    out = json.loads(tool.image_generate_tool(prompt="x"))
+    assert out["success"] is True
+    assert out["image"] == "https://fal.example/1.png"
+
+
+def test_an_image_budget_switched_off_writes_no_ledger(tool):
+    _budget(tool._test_state)
+    tool._test_state["config"]["media_budget"]["image"]["enabled"] = False
+    out = json.loads(tool.image_generate_tool(prompt="x"))
+    assert out["success"] is True
+    assert not tool._test_state["ledger"].exists()
 
 
 def test_images_returned_then_a_later_failure_keep_their_cost(tool, monkeypatch):

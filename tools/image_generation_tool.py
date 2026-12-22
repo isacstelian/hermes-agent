@@ -1290,6 +1290,18 @@ def _session_usage_fields() -> Dict[str, Any]:
     }
 
 
+def _fal_job_definitely_failed(exc: BaseException) -> bool:
+    """True when fal answered the result request with a 4xx: the job failed and is not billed.
+
+    Anything else after a successful submit (5xx while polling, a network drop,
+    a timeout) leaves the job running on fal, where it finishes and is billed.
+    """
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    return isinstance(status, int) and 400 <= status < 500
+
+
 def _settle_image_usage(budget: Any, row_id: Optional[int], **values: Any) -> None:
     """Write the final ledger row; a ledger failure never blocks the image."""
     if budget is None or row_id is None:
@@ -1343,6 +1355,8 @@ def image_generate_tool(
     budget_settings = _image_budget_settings()
     eur_per_image = 0.0
     billed_images = 0
+    requested_images = 0
+    awaiting_fal_result = False  # submitted to fal, result not read yet
 
     # Collect any source images (primary + references) into one ordered list.
     source_images: list = []
@@ -1448,6 +1462,7 @@ def image_generate_tool(
                 requested = max(1, int(requested))
             except (TypeError, ValueError):
                 requested = 1
+            requested_images = requested
             eur_per_image = _eur_per_image(budget_settings["prices"], model_id)
             budget = MediaBudget(budget_settings["ledger_path"], budget_settings["monthly_eur"])
             allowed, budget_row_id = budget.reserve(
@@ -1470,7 +1485,9 @@ def image_generate_tool(
                 }, indent=2, ensure_ascii=False)
 
         handler = _submit_fal_request(endpoint, arguments=arguments)
+        awaiting_fal_result = True
         result = handler.get()
+        awaiting_fal_result = False
 
         generation_time = (datetime.datetime.now() - start_time).total_seconds()
 
@@ -1551,9 +1568,14 @@ def image_generate_tool(
         generation_time = (datetime.datetime.now() - start_time).total_seconds()
         error_msg = f"Error generating image: {str(e)}"
         logger.error("%s", error_msg, exc_info=True)
+        charged_images = billed_images
+        if awaiting_fal_result and not _fal_job_definitely_failed(e):
+            # fal accepted the job and keeps it running; it bills the images
+            # although this call could not read them.
+            charged_images = max(billed_images, requested_images)
         _settle_image_usage(
-            budget, budget_row_id, status="failed", units=billed_images,
-            cost_eur=billed_images * eur_per_image,
+            budget, budget_row_id, status="failed", units=charged_images,
+            cost_eur=charged_images * eur_per_image,
         )
 
         response_data = {
