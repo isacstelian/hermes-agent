@@ -4611,7 +4611,7 @@ class BasePlatformAdapter(ABC):
             "[%s] send_voice fallback: native audio send unavailable for %s",
             self.name, audio_path,
         )
-        text = "⚠️ Couldn't deliver the audio attachment."
+        text = "⚠️ Nu am putut trimite audio-ul."
         if caption:
             text = f"{caption}\n{text}"
         return await self.send(chat_id=chat_id, content=text, reply_to=reply_to, metadata=metadata)
@@ -4812,7 +4812,7 @@ class BasePlatformAdapter(ABC):
         ext = Path(media_path).suffix.lower()
         _VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp"}
         if is_voice or should_send_media_as_audio(self.platform, ext, is_voice=is_voice):
-            text = "⚠️ Couldn't deliver the audio attachment."
+            text = "⚠️ Nu am putut trimite audio-ul."
         elif ext in _VIDEO_EXTS:
             text = "⚠️ Couldn't deliver the video attachment."
         else:

@@ -513,7 +513,7 @@ async def test_outgoing_bad_request_still_uses_base_notice(rig, tmp_path):
     await adapter.send_voice("100", str(audio))
     await clock.advance(30)
     assert adapter._bot.send_voice.await_count == 1
-    assert "Couldn't deliver the audio attachment" in adapter.send.await_args.kwargs["content"]
+    assert "Nu am putut trimite audio-ul." in adapter.send.await_args.kwargs["content"]
 
 
 @pytest.mark.asyncio
