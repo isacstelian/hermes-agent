@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import sqlite3
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -34,8 +35,16 @@ def _connect(path: str | Path | None) -> sqlite3.Connection:
     except OSError:
         pass
     conn = sqlite3.connect(path, timeout=30.0)
-    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=30000")
+    for attempt in range(10):
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            break
+        except sqlite3.OperationalError:
+            if attempt == 9:
+                conn.close()
+                raise
+            time.sleep(0.01 * (attempt + 1))
     conn.execute(_SCHEMA)
     conn.commit()
     return conn
