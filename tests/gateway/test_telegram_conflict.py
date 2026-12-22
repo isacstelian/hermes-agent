@@ -114,12 +114,11 @@ async def test_polling_conflict_retries_before_fatal(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_conflict_retry_drops_pending_updates(monkeypatch):
-    """Conflict recovery must use drop_pending_updates=True (#75017).
+async def test_conflict_retry_preserves_pending_updates(monkeypatch):
+    """Conflict recovery keeps the messages people sent during the conflict.
 
-    Without this, each retry starts a new getUpdates session that
-    immediately gets 409'd by the previous still-expiring session,
-    creating the very conflict we are trying to recover from.
+    drop_pending_updates only empties the server-side queue; the 409 loop of
+    #75017 is stopped by _disarm_ptb_retry_loop, not by this flag.
     """
     adapter = TelegramAdapter(PlatformConfig(enabled=True, token="***"))
     adapter.set_fatal_error_handler(AsyncMock())
@@ -143,10 +142,7 @@ async def test_conflict_retry_drops_pending_updates(monkeypatch):
         conflict("Conflict: terminated by other getUpdates request")
     )
 
-    assert captured.get("drop_pending_updates") is True, (
-        "Conflict retry must use drop_pending_updates=True to terminate "
-        "stale getUpdates sessions on Telegram's servers (#75017)"
-    )
+    assert captured.get("drop_pending_updates") is False
 
 
 @pytest.mark.asyncio
@@ -550,6 +546,22 @@ async def test_reconnect_preserves_pending_updates(monkeypatch):
 
     assert ok is True
     assert captured["drop_pending_updates"] is False
+    await _cancel_heartbeat(adapter)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra, dropped", [({}, False), ({"drop_pending_on_cold_boot": True}, True)])
+async def test_cold_boot_answers_messages_sent_while_the_gateway_was_off(monkeypatch, caplog, extra, dropped):
+    """A restart must not throw away what a person wrote during it, unless the profile asks for that."""
+    adapter = TelegramAdapter(PlatformConfig(enabled=True, token="***", extra=extra))
+    captured = _build_polling_app(monkeypatch, adapter)
+
+    with caplog.at_level("INFO", logger="plugins.platforms.telegram.adapter"):
+        ok = await adapter.connect()
+
+    assert ok is True
+    assert captured["drop_pending_updates"] is dropped
+    assert ("dropping" if dropped else "preserving") + " Telegram updates queued while offline" in caplog.text
     await _cancel_heartbeat(adapter)
 
 
