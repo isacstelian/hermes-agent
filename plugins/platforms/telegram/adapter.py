@@ -3519,6 +3519,7 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
         estimate = credits * eur_per_credit
         fallback_used = False
         active_row_id = None
+        generation_ready = False
         try:
             allowed, row_id = await asyncio.to_thread(
                 reserve_usage, budget_path, monthly_eur=monthly, estimated_eur=estimate,
@@ -3573,6 +3574,11 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
                                         model=model, units=units, credits=credits, cost_eur=0.0)
                 await self.send(chat_id, "Nu am putut genera audio-ul acum.", metadata=metadata)
                 return
+            await asyncio.to_thread(update_usage, budget_path, active_row_id,
+                                    status="fallback" if fallback_used else "ok", provider=provider,
+                                    model=model, units=units, credits=credits,
+                                    cost_eur=0.0 if provider == "edge" else estimate)
+            generation_ready = True
             first_file_id = None
             for audio_path in files:
                 sent = await self.send_voice(chat_id, audio_path, reply_to=message_id, metadata=metadata, is_voice=True)
@@ -3580,14 +3586,11 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
                     raise RuntimeError(sent.error or "send_voice failed")
                 if first_file_id is None and isinstance(sent.raw_response, dict):
                     first_file_id = sent.raw_response.get("file_id")
-            await asyncio.to_thread(update_usage, budget_path, active_row_id, status="fallback" if fallback_used else "ok",
-                                    provider=provider, model=model, units=units, credits=credits,
-                                    cost_eur=0.0 if provider == "edge" else estimate)
             if first_file_id:
                 await asyncio.to_thread(self._listen_store().set_file_id, token, first_file_id)
         except Exception:
             logger.warning("Telegram listen-button generation failed", exc_info=True)
-            if row_id is not None:
+            if row_id is not None and not generation_ready:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(update_usage, budget_path, row_id, status="failed", cost_eur=0.0)
             await self.send(chat_id, "Nu am putut genera audio-ul acum.", metadata=metadata)
