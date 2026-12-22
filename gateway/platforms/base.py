@@ -3536,7 +3536,7 @@ class BasePlatformAdapter(ABC):
         try:
             from hermes_cli.config import load_config
             listen = (load_config().get("tts") or {}).get("listen_button") or {}
-            if listen.get("enabled") and listen.get("disable_auto_tts", True):
+            if self.platform == Platform.TELEGRAM and listen.get("enabled") and listen.get("disable_auto_tts", True):
                 return False
         except Exception:
             pass
@@ -6691,7 +6691,11 @@ class BasePlatformAdapter(ABC):
                 # Telegram's on-demand listen button belongs only to the final
                 # textual answer. The adapter stores the cleaned payload and
                 # adds the keyboard to the last message it sends.
-                if self.platform == Platform.TELEGRAM and text_content and not media_files:
+                if (
+                    self.platform == Platform.TELEGRAM
+                    and text_content
+                    and getattr(event, "_final_agent_response_success", False)
+                ):
                     _listen_meta = getattr(self, "_listen_button_metadata", None)
                     if callable(_listen_meta):
                         _button_meta = _listen_meta(text_content, event)

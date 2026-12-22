@@ -942,12 +942,26 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
         # blow the gateway's connect timeout (#46298).
         self._post_connect_task: Optional[asyncio.Task] = None
         self._listen_store = None
-        self._listen_in_progress: set[str] = set()
+        self._listen_in_progress: dict[str, float] = {}
+        self._listen_tasks: set[asyncio.Task] = set()
+
+    def _get_listen_store(self):
+        if self._listen_store is None and self._listen_button_enabled():
+            try:
+                from gateway.listen_button import ListenButtonStore
+                self._listen_store = ListenButtonStore(self._hermes_home / "listen_button.sqlite")
+            except Exception:
+                logger.debug("listen button store unavailable", exc_info=True)
+        return self._listen_store
+
+    def _listen_task_done(self, task: asyncio.Task) -> None:
+        self._listen_tasks.discard(task)
         try:
-            from gateway.listen_button import ListenButtonStore
-            self._listen_store = ListenButtonStore(self._hermes_home / "listen_button.sqlite")
-        except Exception:
-            logger.debug("listen button store unavailable", exc_info=True)
+            task.result()
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.warning("listen button background task failed: %s", _redact_telegram_error_text(exc))
 
     def _listen_button_enabled(self) -> bool:
         try:
@@ -958,7 +972,8 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
             return False
 
     def _listen_button_metadata(self, text: str, event=None) -> Optional[dict]:
-        if not self._listen_button_enabled() or not text or self._listen_store is None:
+        store = self._get_listen_store()
+        if not self._listen_button_enabled() or not text or store is None:
             return None
         try:
             from gateway.platforms.base import _strip_media_directives
@@ -967,7 +982,7 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
             if not stored_text:
                 return None
             source = getattr(event, "source", None)
-            token = self._listen_store.create(
+            token = store.create(
                 chat_id=getattr(source, "chat_id", ""),
                 thread_id=getattr(source, "thread_id", None),
                 message_id=getattr(event, "message_id", None),
@@ -982,13 +997,18 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
     async def _attach_listen_button(self, chat_id: str, message_id: str, text: str, *, thread_id=None, user_id=None) -> bool:
         if not self._listen_button_enabled() or not text or not self._bot:
             return False
-        if self._listen_store is None:
-            try:
-                from gateway.listen_button import ListenButtonStore
-                self._listen_store = ListenButtonStore(self._hermes_home / "listen_button.sqlite")
-            except Exception:
-                return False
-        token = self._listen_store.create(chat_id=chat_id, thread_id=thread_id, message_id=message_id, text=text, user_id=user_id)
+        store = self._get_listen_store()
+        if store is None:
+            return False
+        try:
+            from gateway.platforms.base import _strip_media_directives
+            from tools.tts_tool import _strip_markdown_for_tts
+            text = _strip_markdown_for_tts(_strip_media_directives(text))
+        except Exception:
+            pass
+        if not text:
+            return False
+        token = store.create(chat_id=chat_id, thread_id=thread_id, message_id=message_id, text=text, user_id=user_id)
         try:
             from hermes_cli.config import load_config
             label = ((load_config().get("tts") or {}).get("listen_button") or {}).get("label", "🔊 Ascultă")
@@ -5242,10 +5262,21 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
             # through to the legacy MarkdownV2 path on permanent/capability
             # errors or DM-topic routing skips; returns directly on success or
             # on a transient failure (which must NOT be legacy-resent).
-            if self._should_attempt_rich(content, metadata=metadata) and not (metadata or {}).get("listen_button_token"):
+            if self._should_attempt_rich(content, metadata=metadata):
                 rich_result = await self._try_send_rich(chat_id, content, reply_to, metadata)
                 if rich_result is not None:
                     if rich_result.success:
+                        if metadata and metadata.get("listen_button_token"):
+                            try:
+                                ids = (rich_result.raw_response or {}).get("message_ids") if isinstance(rich_result.raw_response, dict) else None
+                                last_id = (ids or [rich_result.message_id])[-1]
+                                if last_id and self._listen_store:
+                                    self._listen_store.set_message_id(metadata["listen_button_token"], last_id)
+                                    from hermes_cli.config import load_config
+                                    label = ((load_config().get("tts") or {}).get("listen_button") or {}).get("label", "🔊 Ascultă")
+                                    await self._bot.edit_message_reply_markup(chat_id=normalize_telegram_chat_id(chat_id), message_id=int(last_id), reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=f"la:{metadata['listen_button_token']}")]]))
+                            except Exception:
+                                logger.debug("rich listen button attachment failed", exc_info=True)
                         # Re-trigger typing like the legacy success path does,
                         # but ONLY for intermediate sends. On the final reply
                         # (metadata["notify"]) the gateway has already torn down
@@ -7130,6 +7161,119 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
         except Exception:
             pass
 
+    async def _generate_listen_audio(self, token, row, chat_id, caller_id, *, allow_regen=True):
+        """Generate and deliver one on-demand voice reply outside PTB's handler."""
+        output_paths = []
+        store = self._get_listen_store()
+        try:
+            from hermes_cli.config import load_config
+            from tools.tts_tool import text_to_speech_tool, _strip_markdown_for_tts
+            from gateway.platforms.base import _strip_media_directives
+            from gateway.media_budget import MediaBudget
+            from gateway.session_context import clear_session_vars, set_session_vars
+
+            cfg = load_config()
+            tts_cfg = cfg.get("tts") or {}
+            button_cfg = tts_cfg.get("listen_button") or {}
+            budget_cfg = cfg.get("media_budget") or {}
+            audio_cfg = budget_cfg.get("audio") or {}
+            clean_text = _strip_markdown_for_tts(_strip_media_directives(row["text"]))
+            units = len(clean_text)
+            credits = units * float(audio_cfg.get("credits_per_char", 0.25))
+            estimated = credits * float(audio_cfg.get("eur_per_credit", 0.000145))
+            if tts_cfg.get("provider", "edge") == "edge":
+                estimated = 0.0
+            budget = MediaBudget(budget_cfg.get("ledger_path") or None, budget_cfg.get("monthly_eur", 150))
+            if row.get("telegram_file_id"):
+                cached = await self.send_voice(
+                    chat_id, "", reply_to=row.get("message_id"),
+                    metadata={"file_id": row["telegram_file_id"], "thread_id": row.get("thread_id"), "notify": True},
+                )
+                if cached.success:
+                    return
+                store.set_file_id(token, None)
+            allowed, reservation_id = budget.reserve(
+                estimated_eur=estimated, platform="telegram", chat_id=chat_id,
+                user_id=caller_id, feature="audio", units=units, credits=credits,
+                provider=tts_cfg.get("provider", "edge"), model=(tts_cfg.get(tts_cfg.get("provider", "edge")) or {}).get("model_id"), token=token,
+            )
+            if not allowed:
+                await self._bot.send_message(
+                    chat_id=normalize_telegram_chat_id(chat_id),
+                    text="Audio-ul nu se mai poate genera luna aceasta: s-a atins plafonul lunar.",
+                    reply_to_message_id=int(row["message_id"]) if row.get("message_id") else None,
+                    **self._thread_kwargs_for_send(chat_id, row.get("thread_id"), {"thread_id": row.get("thread_id")}),
+                )
+                return
+
+            provider = tts_cfg.get("provider", "edge")
+            status = "ok"
+            result = None
+            primary_error = None
+            for attempt_provider in (provider, button_cfg.get("fallback_provider")):
+                if not attempt_provider or (result is not None and result.get("success")):
+                    continue
+                if attempt_provider != provider and reservation_id is None:
+                    _, reservation_id = budget.reserve(
+                        estimated_eur=0, platform="telegram", chat_id=chat_id,
+                        user_id=caller_id, feature="audio", units=units, credits=0,
+                        provider=attempt_provider, token=token,
+                    )
+                output_path = str(self._hermes_home / "cache" / "audio" / f"listen-{token}-{len(output_paths)}.ogg")
+                output_paths.append(output_path)
+                tokens = set_session_vars(platform="telegram", chat_id=str(chat_id), thread_id=str(row.get("thread_id") or ""), user_id=str(caller_id))
+                try:
+                    result_json = await asyncio.to_thread(text_to_speech_tool, text=clean_text, output_path=output_path, provider=attempt_provider)
+                    result = json.loads(result_json)
+                except Exception as exc:
+                    primary_error = exc
+                    logger.warning("listen button provider %s failed: %s", attempt_provider, _redact_telegram_error_text(exc))
+                    result = {"success": False, "error": str(exc)}
+                finally:
+                    clear_session_vars(tokens)
+                if result.get("success"):
+                    provider = attempt_provider
+                    status = "fallback" if attempt_provider != tts_cfg.get("provider", "edge") else "ok"
+                    break
+                if attempt_provider == tts_cfg.get("provider", "edge") and reservation_id:
+                    budget.update(reservation_id, status="failed", provider=attempt_provider, cost_eur=0)
+                    reservation_id = None
+            if not result or not result.get("success"):
+                if reservation_id:
+                    budget.update(reservation_id, status="failed", provider=provider, cost_eur=0)
+                logger.warning("listen button generation failed: %s", _redact_telegram_error_text(primary_error or (result or {}).get("error") or "provider_returned_failure"))
+                await self._bot.send_message(chat_id=normalize_telegram_chat_id(chat_id), text="Nu am putut genera audio-ul acum.", reply_to_message_id=int(row["message_id"]) if row.get("message_id") else None, **self._thread_kwargs_for_send(chat_id, row.get("thread_id"), {"thread_id": row.get("thread_id")}))
+                return
+
+            paths = [str(path) for path in (result.get("file_paths") or [result.get("file_path")]) if path]
+            if reservation_id:
+                budget.update(
+                    reservation_id, status=status, provider=provider,
+                    units=units, credits=credits,
+                    cost_eur=0 if provider == "edge" else estimated,
+                )
+            for path in paths:
+                sent = await self.send_voice(chat_id, path, reply_to=row.get("message_id"), metadata={"thread_id": row.get("thread_id"), "notify": True})
+                if not sent.success:
+                    if allow_regen and row.get("telegram_file_id"):
+                        store.set_file_id(token, None)
+                        return await self._generate_listen_audio(token, {**row, "telegram_file_id": None}, chat_id, caller_id, allow_regen=False)
+                    raise RuntimeError(getattr(sent, "error", None) or "voice delivery failed")
+                file_id = (sent.raw_response or {}).get("file_id") if isinstance(sent.raw_response, dict) else None
+                if file_id:
+                    store.set_file_id(token, file_id)
+        except Exception as exc:
+            logger.warning("listen button delivery failed: %s", _redact_telegram_error_text(exc))
+            try:
+                await self._bot.send_message(chat_id=normalize_telegram_chat_id(chat_id), text="Nu am putut genera audio-ul acum.", reply_to_message_id=int(row["message_id"]) if row.get("message_id") else None, **self._thread_kwargs_for_send(chat_id, row.get("thread_id"), {"thread_id": row.get("thread_id")}))
+            except Exception:
+                logger.warning("listen button failure notice failed", exc_info=True)
+        finally:
+            for path in output_paths:
+                try: os.unlink(path)
+                except OSError: pass
+            self._listen_in_progress.pop(token, None)
+
     async def _handle_callback_query(
         self, update: "Update", context: "ContextTypes.DEFAULT_TYPE"
     ) -> None:
@@ -7179,86 +7323,26 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
             ):
                 await query.answer(text="⛔ Nu ai acces la acest buton.")
                 return
-            store = getattr(self, "_listen_store", None)
+            store = self._get_listen_store()
             row = store.get(token) if store else None
-            if (
-                not row
-                or str(row["chat_id"]) != normalized_query_chat_id
-            ):
+            if not row or str(row["chat_id"]) != normalized_query_chat_id:
                 await query.answer(text="Butonul a expirat.")
                 return
+            now = time.monotonic()
+            self._listen_in_progress = {
+                key: started for key, started in self._listen_in_progress.items()
+                if now - started < 600
+            }
             if token in self._listen_in_progress:
                 await query.answer(text="Audio-ul e în lucru")
                 return
+            self._listen_in_progress[token] = now
             await query.answer(text="Pregătesc audio…")
-            if row.get("telegram_file_id"):
-                try:
-                    result = await self.send_voice(
-                        normalized_query_chat_id, "", reply_to=row.get("message_id"),
-                        metadata={"file_id": row["telegram_file_id"], "thread_id": row.get("thread_id")},
-                    )
-                    if not result.success:
-                        logger.warning("listen button file_id resend failed: %s", result.error)
-                except Exception:
-                    logger.warning("listen button file_id resend failed", exc_info=True)
-                return
-            self._listen_in_progress.add(token)
-            output_path = None
-            try:
-                from hermes_cli.config import load_config
-                from tools.tts_tool import text_to_speech_tool, _strip_markdown_for_tts
-                from gateway.platforms.base import _strip_media_directives
-                from gateway.media_budget import MediaBudget
-                cfg = load_config()
-                tts_cfg = cfg.get("tts") or {}
-                button_cfg = tts_cfg.get("listen_button") or {}
-                budget_cfg = cfg.get("media_budget") or {}
-                audio_cfg = budget_cfg.get("audio") or {}
-                credits = len(row["text"]) * float(audio_cfg.get("credits_per_char", 0.25))
-                cost = credits * float(audio_cfg.get("eur_per_credit", 0.000145))
-                budget = MediaBudget(budget_cfg.get("ledger_path") or None, budget_cfg.get("monthly_eur", 150))
-                if not budget.budget_allows(cost):
-                    await self._bot.send_message(chat_id=normalize_telegram_chat_id(normalized_query_chat_id), text="Audio-ul nu se mai poate genera luna aceasta: s-a atins plafonul lunar.")
-                    budget.record_usage(platform="telegram", chat_id=normalized_query_chat_id, user_id=caller_id, feature="audio", provider="", model="", units=len(row["text"]), credits=credits, cost_eur=cost, status="refused_budget", token=token)
-                    return
-                clean_text = _strip_markdown_for_tts(_strip_media_directives(row["text"]))
-                output_path = str(self._hermes_home / "cache" / "audio" / f"listen-{token}.ogg")
-                result_json = await asyncio.to_thread(text_to_speech_tool, text=clean_text, output_path=output_path)
-                result = json.loads(result_json)
-                status = "ok"
-                provider = tts_cfg.get("provider", "edge")
-                if not result.get("success") and button_cfg.get("fallback_provider"):
-                    result_json = await asyncio.to_thread(text_to_speech_tool, text=clean_text, output_path=output_path, provider=button_cfg["fallback_provider"])
-                    result = json.loads(result_json)
-                    status = "fallback"
-                    provider = button_cfg["fallback_provider"]
-                if not result.get("success"):
-                    budget.record_usage(platform="telegram", chat_id=normalized_query_chat_id, user_id=caller_id, feature="audio", provider=provider, units=len(row["text"]), credits=credits, cost_eur=0, status="failed", token=token)
-                    await self._bot.send_message(chat_id=normalize_telegram_chat_id(normalized_query_chat_id), text="Nu am putut genera audio-ul acum.")
-                    return
-                paths = result.get("file_paths") or [result.get("file_path")]
-                audio_path = next((str(p) for p in paths if p), None)
-                sent = await self.send_voice(normalized_query_chat_id, audio_path, reply_to=row.get("message_id"), metadata={"thread_id": row.get("thread_id"), "notify": True})
-                if sent.success:
-                    file_id = getattr(getattr(sent, "raw_response", None), "voice", None)
-                    if isinstance(sent.raw_response, dict):
-                        file_id = sent.raw_response.get("file_id")
-                    if file_id:
-                        store.set_file_id(token, file_id)
-                    budget.record_usage(platform="telegram", chat_id=normalized_query_chat_id, user_id=caller_id, feature="audio", provider=provider, units=len(row["text"]), credits=credits, cost_eur=cost, status=status, token=token)
-            except Exception:
-                logger.warning("listen button generation failed", exc_info=True)
-                try:
-                    await self._bot.send_message(chat_id=normalize_telegram_chat_id(normalized_query_chat_id), text="Nu am putut genera audio-ul acum.")
-                except Exception:
-                    pass
-            finally:
-                if output_path:
-                    try:
-                        os.unlink(output_path)
-                    except OSError:
-                        pass
-                self._listen_in_progress.discard(token)
+            task = asyncio.create_task(self._generate_listen_audio(
+                token, row, normalized_query_chat_id, caller_id,
+            ))
+            self._listen_tasks.add(task)
+            task.add_done_callback(self._listen_task_done)
             return
 
         # --- Model picker callbacks ---
