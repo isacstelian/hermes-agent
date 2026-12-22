@@ -3557,7 +3557,6 @@ def _check_unavailable_skill(command_name: str) -> str | None:
                         f"The **{command_name}** skill is installed but disabled.\n"
                         f"Enable it with: `hermes skills config`"
                     )
-
         # Check optional skills (shipped with repo but not installed)
         from hermes_constants import get_optional_skills_dir
         repo_root = Path(__file__).resolve().parent.parent
@@ -17973,6 +17972,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         "Image routing: text (mode=%s). Pre-analyzing %d image(s) via vision_analyze.",
                         _img_mode, len(image_paths),
                     )
+
                     # Vision enrichment runs before AIAgent.run_conversation(),
                     # so bind this session's resolved runtime explicitly rather
                     # than consulting process-global compatibility mirrors.
@@ -21839,6 +21839,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         """
         if not response or response.startswith("Error:"):
             return False
+
+        try:
+            from hermes_cli.config import load_config as _load_voice_cfg
+            _listen = ((_load_voice_cfg().get("tts") or {}).get("listen_button") or {})
+            if _listen.get("enabled") and _listen.get("disable_auto_tts", True):
+                return False
+        except Exception:
+            pass
 
         chat_id = event.source.chat_id
         voice_key = self._voice_key(event.source.platform, chat_id)
@@ -29666,6 +29674,25 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             "Failed to edit streamed message for session %s: %s",
                             session_key or "?", _edit_err,
                         )
+
+        # Streaming bypasses BasePlatformAdapter's final-send path. Attach the
+        # listen keyboard only after the final edit, on the last visible bubble.
+        if (
+            isinstance(response, dict)
+            and response.get("already_sent")
+            and not response.get("failed")
+            and _sc is not None
+            and getattr(source.platform, "value", source.platform) == "telegram"
+        ):
+            _listen_attach = getattr(getattr(_sc, "adapter", None), "_attach_listen_button", None)
+            if callable(_listen_attach) and getattr(_sc, "message_id", None):
+                try:
+                    await _listen_attach(
+                        source.chat_id, _sc.message_id, response.get("final_response") or "",
+                        thread_id=source.thread_id, user_id=source.user_id,
+                    )
+                except Exception:
+                    logger.debug("stream listen button attachment failed", exc_info=True)
 
         # Schedule deletion of tracked temporary progress bubbles after the
         # final response lands. Failed runs skip this so bubbles remain as
