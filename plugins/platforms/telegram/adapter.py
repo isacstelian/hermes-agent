@@ -3705,7 +3705,7 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
             await self._record_sent_text(chat_id, msg.message_id, quotable_text(chunk, mdv2=True))
         await self._retrigger_typing(chat_id, metadata)
         return SendResult(
-            success=True, message_id=delivered[0] if delivered else None,
+            success=True, message_id=delivered[-1] if delivered else None,
             raw_response={
                 "message_ids": list(delivered), "requested_thread_id": requested_thread_id, "thread_fallback": used_thread_fallback})
 
