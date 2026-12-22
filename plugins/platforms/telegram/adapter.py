@@ -7179,8 +7179,22 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
             audio_cfg = budget_cfg.get("audio") or {}
             clean_text = _strip_markdown_for_tts(_strip_media_directives(row["text"]))
             units = len(clean_text)
-            credits = units * float(audio_cfg.get("credits_per_char", 0.25))
-            estimated = credits * float(audio_cfg.get("eur_per_credit", 0.000145))
+            credits_per_char = float(audio_cfg.get("credits_per_char", 0.25))
+            eur_per_credit = float(audio_cfg.get("eur_per_credit", 0.000145))
+
+            def settled_audio_cost(result, result_provider):
+                billed = result.get("billed_chars") if isinstance(result, dict) else None
+                if isinstance(billed, bool) or not isinstance(billed, (int, float)):
+                    return 0, 0.0, 0.0
+                billed_units = max(0, int(billed))
+                billed_credits = billed_units * credits_per_char
+                billed_cost = billed_credits * eur_per_credit
+                if str(result_provider or "").lower().strip() in {"edge", "piper"}:
+                    billed_cost = 0.0
+                return billed_units, billed_credits, billed_cost
+
+            credits = units * credits_per_char
+            estimated = credits * eur_per_credit
             if tts_cfg.get("provider", "edge") == "edge":
                 estimated = 0.0
             budget = MediaBudget(budget_cfg.get("ledger_path") or None, budget_cfg.get("monthly_eur", 150))
@@ -7236,11 +7250,19 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
                     status = "fallback" if attempt_provider != tts_cfg.get("provider", "edge") else "ok"
                     break
                 if attempt_provider == tts_cfg.get("provider", "edge") and reservation_id:
-                    budget.update(reservation_id, status="failed", provider=attempt_provider, cost_eur=0)
+                    failed_units, failed_credits, failed_cost = settled_audio_cost(result, attempt_provider)
+                    budget.update(
+                        reservation_id, status="failed", provider=attempt_provider,
+                        units=failed_units, credits=failed_credits, cost_eur=failed_cost,
+                    )
                     reservation_id = None
             if not result or not result.get("success"):
                 if reservation_id:
-                    budget.update(reservation_id, status="failed", provider=provider, cost_eur=0)
+                    failed_units, failed_credits, failed_cost = settled_audio_cost(result, provider)
+                    budget.update(
+                        reservation_id, status="failed", provider=provider,
+                        units=failed_units, credits=failed_credits, cost_eur=failed_cost,
+                    )
                 logger.warning("listen button generation failed: %s", _redact_telegram_error_text(primary_error or (result or {}).get("error") or "provider_returned_failure"))
                 await self._bot.send_message(chat_id=normalize_telegram_chat_id(chat_id), text="Nu am putut genera audio-ul acum.", reply_to_message_id=int(row["message_id"]) if row.get("message_id") else None, **self._thread_kwargs_for_send(chat_id, row.get("thread_id"), {"thread_id": row.get("thread_id")}))
                 return
@@ -7248,10 +7270,11 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
             paths = [str(path) for path in (result.get("file_paths") or [result.get("file_path")]) if path]
             output_paths.extend(path for path in paths if path not in output_paths)
             if reservation_id:
+                settled_units, settled_credits, settled_cost = settled_audio_cost(result, provider)
                 budget.update(
                     reservation_id, status=status, provider=provider,
-                    units=units, credits=credits,
-                    cost_eur=0 if provider == "edge" else estimated,
+                    units=settled_units, credits=settled_credits,
+                    cost_eur=settled_cost,
                 )
             for path in paths:
                 sent = await self.send_voice(chat_id, path, reply_to=row.get("message_id"), metadata={"thread_id": row.get("thread_id"), "notify": True})
