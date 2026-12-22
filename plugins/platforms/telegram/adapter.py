@@ -7246,6 +7246,7 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
                 return
 
             paths = [str(path) for path in (result.get("file_paths") or [result.get("file_path")]) if path]
+            output_paths.extend(path for path in paths if path not in output_paths)
             if reservation_id:
                 budget.update(
                     reservation_id, status=status, provider=provider,
