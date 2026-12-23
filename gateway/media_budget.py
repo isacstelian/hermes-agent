@@ -31,11 +31,10 @@ CREATE INDEX IF NOT EXISTS media_usage_month ON media_usage(month_utc, status);"
 
 
 def _default_path() -> Path:
-    try:
-        from hermes_constants import get_hermes_home
-        home = Path(get_hermes_home())
-    except Exception:  # health: allow BLE001 -- path lookup only: a failed HERMES_HOME lookup falls back to a ledger in the working directory; agenti-hermes-imac#1431
-        return Path("media-usage.sqlite")
+    """The shared ledger next to the profiles. A Hermes home that cannot be resolved raises:
+    a ledger in the working directory would start the month at zero and bypass the cap."""
+    from hermes_constants import get_hermes_home
+    home = Path(get_hermes_home())
     if home.parent.name == "profiles":
         return home.parent.parent / "shared" / "media-usage.sqlite"
     return home / "shared" / "media-usage.sqlite"
