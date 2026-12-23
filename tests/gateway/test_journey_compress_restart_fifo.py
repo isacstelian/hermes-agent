@@ -1,3 +1,4 @@
+# CI probe 23.12.2026 (ba5ff601): run this test on the unchanged release/magic-0.23.6 tree; do not merge.
 """Journey: queued followers -> automatic compression -> gateway restart before drain.
 
 One ordinary daemon (real authority, real SQLite, in-process agent loop, loopback model). A turn's
