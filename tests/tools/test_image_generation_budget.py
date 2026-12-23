@@ -261,7 +261,7 @@ def test_the_reservation_prices_every_requested_image(tool):
 
 
 def test_a_ledger_that_cannot_be_updated_still_delivers_the_image(tool, monkeypatch):
-    import gateway.media_budget as media_budget
+    from gateway import media_budget
 
     _budget(tool._test_state)
 
