@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- listen-button gate on streaming TTS (+4 lines); agenti-hermes-imac#1431
 """Agent-turn execution for GatewayRunner: _handle_message_with_agent, _run_agent*, proxy path,
 MCP reload. Bound onto ``GatewayRunner`` via the MRO; ``gateway.run`` internals
 are imported lazily inside method bodies (import cycle) so ``patch("gateway.run.X")`` still works.
@@ -1097,6 +1098,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             and str(getattr(message_type, "value", message_type)).lower() == "voice"
         )
         if _stts_adapter is None or not _is_voice_input or not _stts_adapter._should_auto_tts_for_chat(source.chat_id):
+            return
+        if (callable(getattr(_stts_adapter, "_listen_enabled", None))
+                and _stts_adapter._listen_enabled()
+                and _stts_adapter._listen_button_config().get("disable_auto_tts", True)):
             return
         try:
             from gateway.streaming_tts_consumer import StreamingTTSConsumer

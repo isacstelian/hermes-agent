@@ -423,6 +423,10 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         (Telegram forum topics, Slack reaction handoffs) and so cannot identify the turn; with no
         inbound id the ledger falls back to the event's own (empty) message id. Adapters without
         the base contract and sends without a session key keep the plain send."""
+        if (getattr(getattr(source, "platform", None), "value", getattr(source, "platform", None)) == "telegram"
+                and callable(getattr(adapter, "_listen_enabled", None)) and adapter._listen_enabled()):
+            metadata = dict(metadata or {})
+            metadata["telegram_listen_button"] = True
         if session_key and isinstance(adapter, BasePlatformAdapter):
             result, _ = await adapter.send_final_ledgered(
                 MessageEvent(text="", source=source, ledger_message_id=inbound_message_id),

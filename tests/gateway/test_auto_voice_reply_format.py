@@ -241,3 +241,15 @@ def test_bridge_called_tts_audio_is_delivered():
     other[1]["tool_calls"][0]["function"]["arguments"] = json.dumps(
         {"calls": [{"name": "session_search", "arguments": {"query": "voice"}}]})
     assert _collect_auto_append_media_tags(other) == ([], False)
+
+
+def test_listen_button_disables_telegram_auto_tts(monkeypatch):
+    runner = _make_runner()
+    adapter = _make_adapter(Platform.TELEGRAM)
+    adapter._should_auto_tts_for_chat = MagicMock(return_value=True)
+    runner.adapters[Platform.TELEGRAM] = adapter
+    event = _make_event(Platform.TELEGRAM)
+    monkeypatch.setattr("gateway.run_voice._owner_tts_config", lambda _profile: {
+        "listen_button": {"enabled": True, "disable_auto_tts": True}
+    })
+    assert runner._should_send_voice_reply(event, "hello", []) is False

@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- listen-button gates (+12 lines) in the auto-TTS and final-send paths; agenti-hermes-imac#1431
 """Base platform adapter interface; every platform adapter inherits from BasePlatformAdapter."""
 
 import asyncio
@@ -4072,6 +4073,13 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         """Auto-TTS on voice input (voice-first), gated by /voice or voice.auto_tts;
         skipped when streaming TTS already delivered audio this turn."""
         generation = getattr(interrupt_event, "_hermes_run_generation", None)
+        if self.platform == Platform.TELEGRAM and callable(getattr(self, "_listen_enabled", None)):
+            try:
+                cfg = self._listen_button_config()
+                if cfg.get("enabled") and cfg.get("disable_auto_tts", True):
+                    return False
+            except Exception:
+                logger.warning("[%s] failed to read listen-button TTS settings", self.name, exc_info=True)
         return bool(
             self._should_auto_tts_for_chat(event.source.chat_id)
             and event.message_type == MessageType.VOICE and text_content and not media_files
@@ -4216,6 +4224,11 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         self, event: MessageEvent, session_key: str, text_content: str, metadata: dict[str, Any],
         is_ephemeral_response: bool, ephemeral_ttl: int, record_delivery: Callable) -> None:
         """Normal-lane final: the ledger bracket plus the message-id owner's ephemeral delete."""
+        if (_platform_name(getattr(event.source, "platform", None)) == "telegram"
+                and not is_ephemeral_response and not event.is_command()
+                and callable(getattr(self, "_listen_enabled", None)) and self._listen_enabled()):
+            metadata = dict(metadata or {})
+            metadata["telegram_listen_button"] = True
         result, delivery_adapter = await self.send_final_ledgered(
             event, session_key, text_content, metadata,
             reply_to=_reply_anchor_for_event(event), is_ephemeral_response=is_ephemeral_response)

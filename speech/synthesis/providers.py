@@ -220,10 +220,14 @@ def _generate_elevenlabs(text: str, output_path: str, tts_config: dict[str, Any]
     api_key = _require_key("ELEVENLABS_API_KEY", "elevenlabs", "Get one at https://elevenlabs.io/")
     el_config = tts_config.get("elevenlabs") or {}
     client = _origin()._import_elevenlabs()(api_key=api_key, **_elevenlabs_environment_kwargs(el_config))
-    audio_generator = client.text_to_speech.convert(
-        text=text, voice_id=el_config.get("voice_id", DEFAULT_ELEVENLABS_VOICE_ID),
-        model_id=el_config.get("model_id", DEFAULT_ELEVENLABS_MODEL_ID),
-        output_format="opus_48000_64" if output_path.endswith(".ogg") else "mp3_44100_128")
+    convert_kwargs = {
+        "text": text, "voice_id": el_config.get("voice_id", DEFAULT_ELEVENLABS_VOICE_ID),
+        "model_id": el_config.get("model_id", DEFAULT_ELEVENLABS_MODEL_ID),
+        "output_format": "opus_48000_64" if output_path.endswith(".ogg") else "mp3_44100_128",
+    }
+    if isinstance(el_config.get("voice_settings"), dict):
+        convert_kwargs["voice_settings"] = el_config["voice_settings"]
+    audio_generator = client.text_to_speech.convert(**convert_kwargs)
     with open(output_path, "wb") as f:
         f.writelines(audio_generator)
     return output_path

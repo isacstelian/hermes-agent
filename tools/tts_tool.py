@@ -19,6 +19,7 @@ import os
 import re
 import tempfile
 import uuid
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Callable, Dict, Any, List, Optional
 
@@ -110,6 +111,7 @@ def _check_piper_available() -> bool: return _package_installed("piper")
 
 # --- Defaults / config ---
 DEFAULT_PROVIDER = "edge"
+_TTS_PROVIDER_OVERRIDE: ContextVar[str | None] = ContextVar("tts_provider_override", default=None)
 
 
 def _default_output_dir() -> str:
@@ -124,7 +126,12 @@ def _load_tts_config() -> dict[str, Any]:
     """Return the ``tts`` config section ({} when unavailable)."""
     try:
         from hermes_cli.config import load_config
-        return load_config().get("tts") or {}
+        config = load_config().get("tts") or {}
+        override = _TTS_PROVIDER_OVERRIDE.get()
+        if override:
+            config = copy.deepcopy(config)
+            config["provider"] = override
+        return config
     except ImportError:
         logger.debug("hermes_cli.config not available, using default TTS config")
     except Exception as e:
@@ -191,8 +198,8 @@ _BUILTIN_DISPATCH: dict[str, tuple] = {
               "Run 'hermes tools' and select Piper under TTS.")}
 
 
-def _error_json(message: str) -> str:
-    return json.dumps({"success": False, "error": message}, ensure_ascii=False)
+def _error_json(message: str, *, billed_chars: int = 0) -> str:
+    return json.dumps({"success": False, "error": message, "billed_chars": int(billed_chars)}, ensure_ascii=False)
 
 
 def _run_edge_tts(text: str, file_str: str, tts_config: dict[str, Any]) -> None:
@@ -309,13 +316,15 @@ def _apply_voice_override(tts_config: dict[str, Any], provider: str, voice_id: O
 def _find_voices(find: Any) -> str:
     """``text_to_speech(find_voices=...)``: one page of ElevenLabs voices to pick a voice_id from."""
     if not isinstance(find, dict):
-        return tool_error("find_voices must be an object, e.g. {\"query\": \"orc\"}", success=False)
+        return tool_error("find_voices must be an object, e.g. {\"query\": \"orc\"}", success=False,
+                          billed_chars=0)
     tts_config = _load_tts_config()
     if not elevenlabs_voice_selection_active(tts_config):
-        return tool_error("find_voices needs tts.provider: elevenlabs", success=False)
+        return tool_error("find_voices needs tts.provider: elevenlabs", success=False, billed_chars=0)
     api_key = _resolve_provider_key("ELEVENLABS_API_KEY", "elevenlabs")
     if not api_key:
-        return tool_error("ELEVENLABS_API_KEY not set. Get one at https://elevenlabs.io/", success=False)
+        return tool_error("ELEVENLABS_API_KEY not set. Get one at https://elevenlabs.io/", success=False,
+                          billed_chars=0)
     from tools.tts_elevenlabs_voices import search_voices
     return search_voices(find, tts_config, api_key)
 
@@ -375,11 +384,11 @@ def _media_tag(paths: list[str], voice_compatible: bool) -> str:
     return f"[[audio_as_voice]]\n{media_tag}" if voice_compatible else media_tag
 
 
-def _tool_failure(prefix: str, provider: str, exc: BaseException) -> str:
+def _tool_failure(prefix: str, provider: str, exc: BaseException, *, billed_chars: int = 0) -> str:
     """Log and wrap a synthesis failure as the standard error envelope (traceback except for config errors)."""
     error_msg = f"{prefix} ({provider}): {exc}"
     logger.error("%s", error_msg, exc_info=not isinstance(exc, ValueError))
-    return tool_error(error_msg, success=False)
+    return tool_error(error_msg, success=False, billed_chars=int(billed_chars))
 
 
 def _text_to_speech_single(
@@ -391,6 +400,7 @@ def _text_to_speech_single(
     Command providers resolve BEFORE built-in dispatch, but built-in names short-circuit so
     ``tts.providers.openai.command`` can't shadow OpenAI. Plugins fire only for names that are
     neither; a None return falls through to built-in dispatch (unknown -> Edge default)."""
+    generated = False
     try:
         if command_provider_config is not None:
             logger.info("Generating speech with command TTS provider '%s'...", provider)
@@ -418,8 +428,11 @@ def _text_to_speech_single(
                 logger.warning("Edge TTS failed (%s); falling back to Piper (local)", str(edge_error) or type(edge_error).__name__)
                 provider = "piper"
                 _generate_piper_tts(text, file_str, tts_config)
+        generated = True
         if not os.path.exists(file_str) or os.path.getsize(file_str) == 0:
-            return _error_json(f"TTS generation produced no output (provider: {provider})")
+            return _error_json(
+                f"TTS generation produced no output (provider: {provider})",
+                billed_chars=len(text) if provider == "elevenlabs" else 0)
 
         # Sniff once for every provider: MP3/WAV bytes in a .ogg path render as 0-second bubbles.
         file_str = _repair_ogg_container(file_str)
@@ -429,17 +442,25 @@ def _text_to_speech_single(
         return json.dumps({
             "success": True, "file_path": file_str, "media_tag": _media_tag([file_str], voice_compatible),
             "provider": provider, "voice_compatible": voice_compatible,
+            "billed_chars": len(text) if provider == "elevenlabs" else 0,
         }, ensure_ascii=False)
     except ValueError as e:
-        return _tool_failure("TTS configuration error", provider, e)
+        return _tool_failure("TTS configuration error", provider, e,
+                             billed_chars=len(text) if generated and provider == "elevenlabs" else 0)
     except FileNotFoundError as e:
-        return _tool_failure("TTS dependency missing", provider, e)
+        return _tool_failure("TTS dependency missing", provider, e,
+                             billed_chars=len(text) if generated and provider == "elevenlabs" else 0)
     except Exception as e:
-        return _tool_failure("TTS generation failed", provider, e)
+        return _tool_failure("TTS generation failed", provider, e,
+                             billed_chars=len(text) if generated and provider == "elevenlabs" else 0)
 
 
 class _ChunkFailed(Exception):
     """One chunk's synthesis returned an error envelope; message is the final tool error text."""
+
+    def __init__(self, message: str, billed_chars: int = 0):
+        super().__init__(message)
+        self.billed_chars = int(billed_chars)
 
 
 def _synthesize_chunks(chunks: list[str], base_path: Path, generated_artifacts: set, **single_kwargs) -> tuple:
@@ -459,17 +480,25 @@ def _synthesize_chunks(chunks: list[str], base_path: Path, generated_artifacts: 
             # nor sweep it; on success the delivery step os.replace()s the audio over it (overwrite).
             chunk_path = chunk_path.with_name(f".{chunk_path.stem}.{uuid.uuid4().hex}{chunk_path.suffix}")
         generated_artifacts.add(str(chunk_path))
-        raw_result = _text_to_speech_single(chunk, str(chunk_path), **single_kwargs)
+        try:
+            raw_result = _text_to_speech_single(chunk, str(chunk_path), **single_kwargs)
+        except Exception as exc:
+            billed_chars = sum(int(result.get("billed_chars") or 0) for result in chunk_results)
+            raise _ChunkFailed(f"TTS chunk {index} failed ({provider}): {exc}", billed_chars) from exc
         try:
             chunk_result = json.loads(raw_result)
         except (json.JSONDecodeError, TypeError):
             raise RuntimeError(f"TTS chunk {index} returned invalid JSON: {str(raw_result)[:200]}")
         if not chunk_result.get("success"):
             error_msg = chunk_result.get("error", "unknown error")
-            raise _ChunkFailed(f"TTS chunk {index} failed ({provider}): {error_msg}")
+            billed_chars = sum(int(result.get("billed_chars") or 0) for result in chunk_results)
+            billed_chars += int(chunk_result.get("billed_chars") or 0)
+            raise _ChunkFailed(f"TTS chunk {index} failed ({provider}): {error_msg}", billed_chars)
         actual_path = str(chunk_result.get("file_path") or chunk_path)
         if not os.path.isfile(actual_path) or os.path.getsize(actual_path) <= 0:
-            raise RuntimeError(f"TTS chunk {index} produced no final audio: {actual_path}")
+            billed_chars = sum(int(result.get("billed_chars") or 0) for result in chunk_results)
+            billed_chars += int(chunk_result.get("billed_chars") or 0)
+            raise _ChunkFailed(f"TTS chunk {index} produced no final audio: {actual_path}", billed_chars)
         generated_artifacts.add(actual_path)
         encoded_paths.append(actual_path)
         chunk_results.append(chunk_result)
@@ -491,23 +520,23 @@ def text_to_speech_tool(
     if find_voices is not None:  # {} = browse with the defaults
         return _find_voices(find_voices)
     if not text or not text.strip():
-        return tool_error("Text is required", success=False)
+        return tool_error("Text is required", success=False, billed_chars=0)
     try:  # shared cleaner: markdown, emoji, think blocks, verifier footer, units, newlines
         from speech.synthesis.text_normalize import prepare_spoken_text
         text = prepare_spoken_text(text, max_chars=None)
     except Exception:
         text = text.strip()
     if not text:
-        return tool_error("Text is empty after TTS cleanup", success=False)
+        return tool_error("Text is empty after TTS cleanup", success=False, billed_chars=0)
     tts_config, provider = _apply_call_overrides(_load_tts_config(), speed)
     tts_config, error = _apply_voice_override(tts_config, provider, voice_id)
     if error:
-        return error
+        return json.dumps({**json.loads(error), "billed_chars": 0}, ensure_ascii=False)
     command_provider_config = _resolve_command_provider_config(provider, tts_config)
     max_len = _resolve_max_text_length(provider, tts_config)
     chunks = _split_text_for_tts(text, max_len)
     if not chunks:
-        return tool_error("Text is required", success=False)
+        return tool_error("Text is required", success=False, billed_chars=0)
     if len(chunks) > 1:
         logger.info("TTS text for provider %s split into %d chunks (input=%d chars, cap=%d)",
                     provider, len(chunks), len(text), max_len)
@@ -519,11 +548,13 @@ def text_to_speech_tool(
         return error
     generated_artifacts: set[str] = set()
     final_paths: list[str] = []
+    billed_chars = 0
     try:
         encoded_paths, chunk_results = _synthesize_chunks(
             chunks, base_path, generated_artifacts, provider=provider, tts_config=tts_config,
             command_provider_config=command_provider_config, want_opus=want_opus,
             instructions=instructions)
+        billed_chars = sum(int(result.get("billed_chars") or 0) for result in chunk_results)
         voice_compatible = bool(chunk_results) and all(bool(r.get("voice_compatible")) for r in chunk_results)
         delivery_base = base_path.with_suffix(Path(encoded_paths[0]).suffix)
         final_paths, combined_chunks = _build_audio_delivery_files(
@@ -536,21 +567,31 @@ def text_to_speech_tool(
             "provider": chunk_results[0].get("provider", provider), "voice_compatible": voice_compatible,
             "chunk_count": len(chunks), "delivery_file_count": len(final_paths),
             "combined_chunks": bool(combined_chunks),
+            "billed_chars": billed_chars,
             "delivery_profile": {
                 "platform": delivery_profile.platform, "max_file_bytes": delivery_profile.max_file_bytes,
                 "target_file_bytes": delivery_profile.target_file_bytes},
         }, ensure_ascii=False)
     except _ChunkFailed as exc:
-        return tool_error(str(exc), success=False)
+        return tool_error(str(exc), success=False, billed_chars=exc.billed_chars)
     except ValueError as exc:
-        return _tool_failure("TTS delivery error", provider, exc)
+        return _tool_failure("TTS delivery error", provider, exc, billed_chars=billed_chars)
     except Exception as exc:
-        return _tool_failure("TTS long-form generation failed", provider, exc)
+        return _tool_failure("TTS long-form generation failed", provider, exc, billed_chars=billed_chars)
     finally:
         final_absolute = {os.path.abspath(path) for path in final_paths}
         for artifact in generated_artifacts:
             if os.path.abspath(artifact) not in final_absolute:
                 _remove_quietly(artifact)
+
+
+def text_to_speech_with_provider(text: str, *, provider: str, output_path: Optional[str] = None) -> str:
+    """Internal fallback entry point used by delivery surfaces without changing the model tool schema."""
+    token = _TTS_PROVIDER_OVERRIDE.set(provider)
+    try:
+        return text_to_speech_tool(text=text, output_path=output_path)
+    finally:
+        _TTS_PROVIDER_OVERRIDE.reset(token)
 
 
 # --- check_fn ---

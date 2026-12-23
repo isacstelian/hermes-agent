@@ -111,7 +111,23 @@ tts:
     # noise_w_scale: 0.8
     # volume: 1.0                               # 0.5 = half as loud
     # normalize_audio: true
+  listen_button:
+    enabled: false                 # Telegram: show "🔊 Ascultă" under final replies
+    label: "🔊 Ascultă"
+    disable_auto_tts: true        # stop automatic voice replies while the button is enabled
+    fallback_provider: edge       # one fallback attempt after the primary provider fails
+
+media_budget:
+  ledger_path: ""                # shared SQLite ledger, empty uses the Hermes home default
+  monthly_eur: 150
+  audio:
+    credits_per_char: 0.25
+    eur_per_credit: 0.000145
 ```
+
+When enabled, Telegram stores the cleaned final reply behind a short-lived callback token and
+synthesizes audio only after the user taps the button. Repeated taps reuse Telegram's `file_id`.
+The shared ledger applies the monthly cap to audio and future media features.
 
 KittenTTS is not available on Intel macOS or Windows ARM64: its dependencies publish no `onnxruntime` or PyTorch wheels for those platforms. Selecting it there reports the provider unavailable.
 

@@ -305,7 +305,7 @@ async def _deliver_parts(
         sent.append(result)
     logger.info("Telegram: delivered an oversized rich message in %d parts", total)
     return SendResult(
-        success=True, message_id=sent[0].message_id,
+        success=True, message_id=sent[-1].message_id,
         raw_response={"message_ids": [r.message_id for r in sent if r.message_id is not None]})
 
 

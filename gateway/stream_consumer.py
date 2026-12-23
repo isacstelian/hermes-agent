@@ -282,6 +282,10 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
             meta["expect_edits"] = True
         if final:
             meta["notify"] = True
+            if (getattr(getattr(self.adapter, "platform", None), "value", getattr(self.adapter, "platform", None)) == "telegram"
+                    and callable(getattr(self.adapter, "_listen_enabled", None))
+                    and self.adapter._listen_enabled()):
+                meta["telegram_listen_button"] = True
         return meta or None
 
     # Read-only views for the gateway (flag semantics: see _clear_turn_final_flags).

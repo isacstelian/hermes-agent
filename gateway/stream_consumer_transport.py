@@ -28,17 +28,19 @@ class StreamTransportMixin:
 
     _MIN_NEW_MSG_CHARS = 4
 
-    async def _edit_message(self, *, message_id: str, content: str, finalize: bool = False):
+    async def _edit_message(self, *, message_id: str, content: str, finalize: bool = False,
+                            is_turn_final: bool = False):
         """Edit via the adapter, passing routing metadata when supported."""
         # Contract: adapters must accept finalize= even when False (test-guarded).
         kwargs = dict(chat_id=self.chat_id, message_id=message_id, content=content,
                       finalize=finalize)
-        if self.metadata:
+        metadata = self._metadata_for_send(final=finalize and is_turn_final, expect_edits=not finalize)
+        if metadata:
             try:
                 params = inspect.signature(self.adapter.edit_message).parameters
                 if "metadata" in params or any(
                     param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()):
-                    kwargs["metadata"] = self.metadata
+                    kwargs["metadata"] = metadata
             except (TypeError, ValueError):
                 pass
         return await self.adapter.edit_message(**kwargs)
@@ -309,7 +311,7 @@ class StreamTransportMixin:
         stale_ids = self._stale_preview_ids()
         try:
             result = await self.adapter.send(
-                chat_id=self.chat_id, content=text, metadata=self._metadata_for_send(final=True))
+                chat_id=self.chat_id, content=text, metadata=self._metadata_for_send(final=is_turn_final))
         except Exception as e:
             logger.debug("Fresh-final send failed, falling back to edit: %s", e)
             if not await self._uncertain_send_fully_shown(e):
@@ -400,7 +402,7 @@ class StreamTransportMixin:
                     # A failed send disabled edits: a preview sent now could never be updated and
                     # would stay on screen truncated next to the final reply. Send only the final.
                     return False
-                return await self._first_send(text, finalize=finalize, raw_text=pre_fence_text)
+                return await self._first_send(text, finalize=finalize, is_turn_final=is_turn_final, raw_text=pre_fence_text)
             if not self._edit_supported:
                 return False  # edits unsupported; fallback path sends the final
             return await self._edit_existing(text, finalize=finalize, is_turn_final=is_turn_final)
@@ -491,7 +493,7 @@ class StreamTransportMixin:
         # send must still fire so the user gets a real message.
         return True if await self._send_draft_frame(frame_text) else None
 
-    async def _first_send(self, text: str, *, finalize: bool, raw_text: Optional[str] = None,
+    async def _first_send(self, text: str, *, finalize: bool, is_turn_final: bool = True, raw_text: Optional[str] = None,
                           ) -> bool:
         """First send, threaded to the user's message (correct topic/thread). ``raw_text`` is
         ``text`` before display-only fence closing."""
@@ -507,7 +509,7 @@ class StreamTransportMixin:
         try:
             result = await self.adapter.send(
                 chat_id=self.chat_id, content=text, reply_to=self._initial_reply_to_id,
-                metadata=self._metadata_for_send(final=finalize, expect_edits=not finalize))
+                metadata=self._metadata_for_send(final=finalize and is_turn_final, expect_edits=not finalize))
         except Exception as exc:
             logger.error("Stream first send error: %s", exc, exc_info=True)
             if await self._uncertain_send_fully_shown(exc):
@@ -552,7 +554,7 @@ class StreamTransportMixin:
         ) and await self._try_fresh_final(text, is_turn_final=is_turn_final):
             return True
         result = await self._edit_message(message_id=self._message_id, content=text,
-                                          finalize=finalize)
+                                          finalize=finalize, is_turn_final=is_turn_final)
         if not result.success:
             return await self._on_edit_failure(result, text, finalize=finalize,
                                                is_turn_final=is_turn_final)

@@ -22,6 +22,12 @@ TTS_DEFAULTS = {
         "voice_id": "pNInz6obpgDQGcFmaJgB",  # Adam
         "model_id": "eleven_multilingual_v2",
     },
+    "listen_button": {
+        "enabled": False,
+        "label": "🔊 Ascultă",
+        "disable_auto_tts": True,
+        "fallback_provider": "edge",
+    },
     "openai": {
         "model": "gpt-4o-mini-tts",
         # gpt-4o-mini-tts voices: alloy, ash, ballad, cedar, coral, echo, fable, marin, nova,
