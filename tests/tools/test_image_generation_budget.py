@@ -333,3 +333,17 @@ def test_the_row_profile_is_the_active_profile(tool, monkeypatch):
     tool.image_generate_tool(prompt="x")
     [row] = _rows(tool._test_state)
     assert row["profile"] == "carmen-backoffice"
+
+
+def test_an_unreadable_budget_refuses_before_fal_is_called(tool, monkeypatch):
+    _budget(tool._test_state)
+
+    def broken_config():
+        raise OSError("config.yaml unreadable")
+
+    monkeypatch.setattr("hermes_cli.config.load_config", broken_config)
+    out = json.loads(tool.image_generate_tool(prompt="x"))
+    assert out["success"] is False
+    assert out["error_type"] == "budget_unreadable"
+    assert tool._test_state["calls"] == []
+    assert not tool._test_state["ledger"].exists()

@@ -223,7 +223,7 @@ DEFAULT_EUR_PER_IMAGE = {
 def _configured_fal_quality() -> Optional[str]:
     """``image_gen.fal.quality`` when set; the payload whitelist keeps it to models that accept it."""
     try:
-        from hermes_cli.config import load_config  # health: allow PLC0415 -- lazy import: tools/ loads without the gateway and CLI packages, like the existing load_config import in this file; agenti-hermes-imac#1431
+        from hermes_cli.config import load_config  # health: allow PLC0415 -- lazy so a test's patch of hermes_cli.config.load_config reaches this call, like the existing load_config import in this file; agenti-hermes-imac#1431
         img_cfg = (load_config() or {}).get("image_gen")
         fal_cfg = img_cfg.get("fal") if isinstance(img_cfg, dict) else None
         value = fal_cfg.get("quality") if isinstance(fal_cfg, dict) else None
@@ -234,18 +234,22 @@ def _configured_fal_quality() -> Optional[str]:
     return None
 
 
+class ImageBudgetUnreadable(RuntimeError):
+    """The config could not be read, so nobody can tell whether images are capped."""
+
+
 def _image_budget_settings() -> Optional[dict[str, Any]]:
     """The media budget for images, or None when it is off.
 
     Off unless ``media_budget.image.enabled`` is true, so profiles without the block keep
-    today's behaviour (no ledger, no cap).
+    today's behaviour (no ledger, no cap). A config that cannot be read raises
+    ImageBudgetUnreadable: a paid call must not go out uncapped because of a read error.
     """
     try:
-        from hermes_cli.config import load_config  # health: allow PLC0415 -- lazy import: tools/ loads without the gateway and CLI packages, like the existing load_config import in this file; agenti-hermes-imac#1431
+        from hermes_cli.config import load_config  # health: allow PLC0415 -- lazy so a test's patch of hermes_cli.config.load_config reaches this call, like the existing load_config import in this file; agenti-hermes-imac#1431
         budget_cfg = (load_config() or {}).get("media_budget") or {}
-    except Exception as exc:  # health: allow BLE001 -- on a config read failure the image budget is off, as for a profile without the block (logged at debug); agenti-hermes-imac#1431
-        logger.debug("Could not load media_budget from config: %s", exc)
-        return None
+    except Exception as exc:  # health: allow BLE001 -- fails closed: re-raised as ImageBudgetUnreadable, the caller refuses the image and logs the traceback; agenti-hermes-imac#1431
+        raise ImageBudgetUnreadable("media_budget could not be read") from exc
     image_cfg = budget_cfg.get("image") if isinstance(budget_cfg, dict) else None
     if not isinstance(image_cfg, dict) or not image_cfg.get("enabled"):
         return None
@@ -641,19 +645,27 @@ def image_generate_tool(
                        "modality": modality, "source_images": len(source_images)},
         "error": None, "success": False, "images_generated": 0, "generation_time": 0}
     start_time = datetime.datetime.now()
-    budget_settings = _image_budget_settings()
-    budget_row_id: Optional[int] = None
-    eur_per_image = 0.0
-    requested_images = 0
-    billed_images = 0
-    budget_model: Optional[str] = None
-    awaiting_fal_result = False  # submitted to fal, result not read yet
 
     def finish(generation_time: float, response: dict[str, Any]) -> str:
         debug_call_data["generation_time"] = generation_time
         _debug.log_call("image_generate_tool", debug_call_data)
         _debug.save()
         return json.dumps(response, indent=2, ensure_ascii=False)
+    try:
+        budget_settings = _image_budget_settings()
+    except ImageBudgetUnreadable:
+        logger.warning("Image generation refused: the media budget could not be read", exc_info=True)
+        debug_call_data["error"] = "budget_unreadable"
+        return finish(0.0, {
+            "success": False, "image": None,
+            "error": "The media budget settings could not be read, so no image was generated.",
+            "error_type": "budget_unreadable"})
+    budget_row_id: Optional[int] = None
+    eur_per_image = 0.0
+    requested_images = 0
+    billed_images = 0
+    budget_model: Optional[str] = None
+    awaiting_fal_result = False  # submitted to fal, result not read yet
     try:
         endpoint, arguments = _prepare_fal_request(
             model_id, meta, prompt, aspect_ratio, seed,
