@@ -210,6 +210,106 @@ def _resolve_fal_model() -> tuple:
     return model_id, FAL_MODELS[model_id]
 
 
+# --- Monthly media budget for images (shared ledger with the Telegram listen button) ---
+IMAGE_BUDGET_REFUSAL = "S-a atins plafonul lunar pentru poze. Poți încerca din nou de luna viitoare."
+DEFAULT_EUR_PER_IMAGE = {
+    "default": 0.05,
+    "openai/gpt-image-2.6/flare/text-to-image": 0.045,
+    "openai/gpt-image-2.6/sunburst/text-to-image": 0.06,
+    "google/nano-banana-3": 0.04,
+}
+
+
+def _configured_fal_quality() -> Optional[str]:
+    """``image_gen.fal.quality`` when set; the payload whitelist keeps it to models that accept it."""
+    try:
+        from hermes_cli.config import load_config
+        img_cfg = (load_config() or {}).get("image_gen")
+        fal_cfg = img_cfg.get("fal") if isinstance(img_cfg, dict) else None
+        value = fal_cfg.get("quality") if isinstance(fal_cfg, dict) else None
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    except Exception as exc:
+        logger.debug("Could not load image_gen.fal.quality from config: %s", exc)
+    return None
+
+
+def _image_budget_settings() -> Optional[Dict[str, Any]]:
+    """The media budget for images, or None when it is off.
+
+    Off unless ``media_budget.image.enabled`` is true, so profiles without the block keep
+    today's behaviour (no ledger, no cap).
+    """
+    try:
+        from hermes_cli.config import load_config
+        budget_cfg = (load_config() or {}).get("media_budget") or {}
+    except Exception as exc:
+        logger.debug("Could not load media_budget from config: %s", exc)
+        return None
+    image_cfg = budget_cfg.get("image") if isinstance(budget_cfg, dict) else None
+    if not isinstance(image_cfg, dict) or not image_cfg.get("enabled"):
+        return None
+    prices = dict(DEFAULT_EUR_PER_IMAGE)
+    configured = image_cfg.get("eur_per_image")
+    if isinstance(configured, dict):
+        for key, value in configured.items():
+            try:
+                prices[str(key)] = max(0.0, float(value))
+            except (TypeError, ValueError):
+                logger.warning("Ignoring invalid media_budget.image.eur_per_image[%s]", key)
+    return {
+        "ledger_path": budget_cfg.get("ledger_path") or None,
+        "monthly_eur": float(budget_cfg.get("monthly_eur", 150)),
+        "prices": prices,
+    }
+
+
+def _eur_per_image(prices: Dict[str, float], model_id: str) -> float:
+    return float(prices.get(model_id, prices.get("default", DEFAULT_EUR_PER_IMAGE["default"])))
+
+
+def _image_usage_identity() -> Dict[str, Any]:
+    """Who asked for the image: profile plus the gateway session; ``cli`` outside a gateway."""
+    try:
+        from gateway.session_context import get_session_env
+        platform = get_session_env("HERMES_SESSION_PLATFORM", "").strip()
+        chat_id = get_session_env("HERMES_SESSION_CHAT_ID", "").strip()
+        user_id = get_session_env("HERMES_SESSION_USER_ID", "").strip()
+    except Exception:
+        platform = chat_id = user_id = ""
+    try:
+        from hermes_cli.profiles import get_active_profile_name
+        profile = get_active_profile_name() or "default"
+    except Exception:
+        profile = "default"
+    return {"profile": profile, "platform": platform or "cli",
+            "chat_id": chat_id or None, "user_id": user_id or None}
+
+
+def _fal_job_definitely_failed(exc: BaseException) -> bool:
+    """True only when fal rejected the job's input (HTTP 400/422 on status or result).
+
+    Anything else after a successful submit (5xx while polling, 408/409/429 after the SDK's own
+    retries, a rotated key, a network drop, a user interrupt) leaves the job running on fal,
+    where it finishes and is billed, so the ledger keeps its cost.
+    """
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    return status in (400, 422)
+
+
+def _settle_image_usage(budget_settings: Optional[Dict[str, Any]], row_id: Optional[int], **values: Any) -> None:
+    """Write the final ledger row; a ledger failure never blocks the image."""
+    if budget_settings is None or row_id is None:
+        return
+    try:
+        from gateway.media_budget import update_usage
+        update_usage(budget_settings["ledger_path"], row_id, provider="fal", **values)
+    except Exception:
+        logger.warning("Could not update image usage row %s", row_id, exc_info=True)
+
+
 _SIZE_KEY_BY_STYLE = {"image_size_preset": "image_size", "gpt_literal": "image_size",
                       "aspect_ratio": "aspect_ratio"}
 
@@ -518,6 +618,14 @@ def image_generate_tool(
     if fal_model in FAL_MODELS:
         model_id, meta = fal_model, FAL_MODELS[fal_model]
     else:
+        configured_model = _read_image_gen_key("model") or os.getenv("FAL_IMAGE_MODEL", "").strip()
+        if configured_model and configured_model not in FAL_MODELS:
+            # A typo or a model this release does not know must not bill another model silently.
+            logger.warning("Unknown image model '%s' in image_gen.model; not calling FAL", configured_model)
+            return json.dumps({
+                "success": False, "image": None,
+                "error": f"unknown image model '{configured_model}'",
+                "error_type": "unknown_model"}, indent=2, ensure_ascii=False)
         model_id, meta = _resolve_fal_model()
     refs = reference_image_urls if isinstance(reference_image_urls, (list, tuple)) else []
     source_images = [c.strip() for c in (image_url, *refs) if isinstance(c, str) and c.strip()]
@@ -525,13 +633,21 @@ def image_generate_tool(
     modality = "image" if use_edit else "text"
     overrides: dict[str, Any] = {
         "num_inference_steps": num_inference_steps, "guidance_scale": guidance_scale,
-        "num_images": num_images, "output_format": output_format}
+        "num_images": num_images, "output_format": output_format,
+        "quality": _configured_fal_quality()}
     debug_call_data = {
         "model": model_id,
         "parameters": {"prompt": prompt, "aspect_ratio": aspect_ratio, **overrides, "seed": seed,
                        "modality": modality, "source_images": len(source_images)},
         "error": None, "success": False, "images_generated": 0, "generation_time": 0}
     start_time = datetime.datetime.now()
+    budget_settings = _image_budget_settings()
+    budget_row_id: Optional[int] = None
+    eur_per_image = 0.0
+    requested_images = 0
+    billed_images = 0
+    budget_model: Optional[str] = None
+    awaiting_fal_result = False  # submitted to fal, result not read yet
 
     def finish(generation_time: float, response: dict[str, Any]) -> str:
         debug_call_data["generation_time"] = generation_time
@@ -542,25 +658,54 @@ def image_generate_tool(
         endpoint, arguments = _prepare_fal_request(
             model_id, meta, prompt, aspect_ratio, seed,
             {k: v for k, v in overrides.items() if v is not None}, source_images)
-        result = _wait_fal_result(_submit_fal_request(endpoint, arguments=arguments))
+        if budget_settings is not None:
+            from gateway.media_budget import reserve_usage
+            try:
+                requested_images = max(1, int(arguments.get("num_images") or 1))
+            except (TypeError, ValueError):
+                requested_images = 1
+            eur_per_image = _eur_per_image(budget_settings["prices"], model_id)
+            budget_model = endpoint
+            allowed, budget_row_id = reserve_usage(
+                budget_settings["ledger_path"], monthly_eur=budget_settings["monthly_eur"],
+                estimated_eur=requested_images * eur_per_image, feature="image", units=requested_images,
+                credits=0.0, provider="fal", model=endpoint, **_image_usage_identity())
+            if not allowed:
+                logger.warning("Image generation refused by the monthly media budget (%s)", endpoint)
+                debug_call_data["error"] = "refused_budget"
+                return finish((datetime.datetime.now() - start_time).total_seconds(), {
+                    "success": False, "image": None, "error": IMAGE_BUDGET_REFUSAL,
+                    "error_type": "budget_refused"})
+        handler = _submit_fal_request(endpoint, arguments=arguments)
+        awaiting_fal_result = True
+        result = _wait_fal_result(handler)
+        awaiting_fal_result = False
         generation_time = (datetime.datetime.now() - start_time).total_seconds()
         if not result or "images" not in result:
             raise ValueError("Invalid response from FAL.ai API — no images returned")
         images = result.get("images", [])
         if not images:
             raise ValueError("No images were generated")
+        # fal bills every image it returns, even if a later step fails.
+        billed_images = sum(1 for img in images if isinstance(img, dict) and img.get("url"))
         # Explicit ``upscale`` wins, including for edits; the catalog default never upscales
         # edits (Clarity is a text-to-image pass and must not silently alter compositions).
         if upscale is not None:
             should_upscale = bool(upscale)
         else:
             should_upscale = bool(meta.get("upscale", False)) and not use_edit
+        if should_upscale and budget_settings is not None:
+            # The upscaler is a second paid call the ledger does not price.
+            logger.info("Skipping upscale: the media budget is on for images")
+            should_upscale = False
         formatted_images = _format_images(images, should_upscale, prompt)
         if not formatted_images:
             raise ValueError("No valid image URLs returned from API")
         upscaled_count = sum(1 for img in formatted_images if img.get("upscaled"))
         logger.info("Generated %s image(s) in %.1fs (%s upscaled) via %s [%s]",
                     len(formatted_images), generation_time, upscaled_count, endpoint, modality)
+        _settle_image_usage(budget_settings, budget_row_id, status="ok", model=budget_model,
+                            units=billed_images, cost_eur=billed_images * eur_per_image)
         debug_call_data["success"] = True
         debug_call_data["images_generated"] = len(formatted_images)
         return finish(generation_time, {
@@ -572,6 +717,13 @@ def image_generate_tool(
         error_msg = f"Error generating image: {e!s}"
         logger.error("%s", error_msg, exc_info=True)
         debug_call_data["error"] = error_msg
+        charged_images = billed_images
+        if awaiting_fal_result and not _fal_job_definitely_failed(e):
+            # fal accepted the job and keeps it running; it bills the images although this call
+            # could not read them (including a user interrupt, which abandons the wait only).
+            charged_images = max(billed_images, requested_images)
+        _settle_image_usage(budget_settings, budget_row_id, status="failed", model=budget_model,
+                            units=charged_images, cost_eur=charged_images * eur_per_image)
         generation_time = (datetime.datetime.now() - start_time).total_seconds()
         return finish(generation_time,
                       {"success": False, "image": None, "error": str(e), "error_type": type(e).__name__})
