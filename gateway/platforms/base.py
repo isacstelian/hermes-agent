@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- listen-button gates (+12 lines) in the auto-TTS and final-send paths; agenti-hermes-imac#1431
 """Base platform adapter interface; every platform adapter inherits from BasePlatformAdapter."""
 
 import asyncio
