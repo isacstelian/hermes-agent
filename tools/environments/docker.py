@@ -93,6 +93,63 @@ def _extra_args_use_host_bind(extra_args: list[str]) -> bool:
     return False
 
 
+def _precreate_nested_mountpoints(home_dir: str, mount_args: list[str]) -> None:
+    """Create the mountpoints nested under the ``/root`` bind as this user.
+
+    The daemon creates a missing mountpoint itself, as root, inside the
+    bind-mounted *home_dir*. A ``--user`` container then cannot write next to it
+    (``/root/.hermes/cache/<new dir>`` fails with EACCES). Existing entries keep
+    their owner, and a failure only logs: Docker still creates what is missing.
+    """
+    home_root = Path(os.path.realpath(home_dir))
+    for index, arg in enumerate(mount_args):
+        flag, inline, spec = arg.partition("=")
+        if flag not in ("-v", "--volume", "--mount"):
+            continue
+        if not inline:
+            spec = mount_args[index + 1] if index + 1 < len(mount_args) else ""
+        if flag == "--mount":
+            fields = dict(field.partition("=")[::2] for field in spec.split(","))
+            source = fields.get("source") or fields.get("src") or ""
+            destination = (
+                fields.get("target") or fields.get("dst")
+                or fields.get("destination") or ""
+            )
+        else:
+            # The optional prefix keeps a Windows drive letter in the source.
+            match = re.match(r"((?:[A-Za-z]:[\\/])?[^:]*):(/[^:]*)", spec)
+            source, destination = match.groups() if match else ("", "")
+
+        destination = posixpath.normpath(destination)
+        if not destination.startswith("/root/"):
+            continue
+        mountpoint = os.path.join(home_dir, destination.removeprefix("/root/"))
+        try:
+            # The sandbox can write to its home, so a symlink it left there must
+            # not make the host create paths elsewhere.
+            if not Path(os.path.realpath(mountpoint)).is_relative_to(home_root):
+                logger.warning(
+                    "Docker: not pre-creating mountpoint %s: it resolves outside "
+                    "the sandbox home", destination,
+                )
+                continue
+            # Named volumes and missing sources are mounted as directories.
+            if (
+                _volume_spec_uses_host_path(source)
+                and os.path.exists(source)
+                and not os.path.isdir(source)
+            ):
+                os.makedirs(os.path.dirname(mountpoint), exist_ok=True)
+                if not os.path.exists(mountpoint):
+                    Path(mountpoint).touch()
+            else:
+                os.makedirs(mountpoint, exist_ok=True)
+        except OSError as exc:
+            logger.warning(
+                "Docker: could not pre-create mountpoint %s: %s", destination, exc,
+            )
+
+
 def _normalize_forward_env_names(forward_env: list[str] | None) -> list[str]:
     """Return a deduplicated list of valid environment variable names."""
     normalized: list[str] = []
@@ -1581,6 +1638,8 @@ class DockerEnvironment(BaseEnvironment):
             + validated_extra
         )
         logger.info("Docker run_args: %s", all_run_args)
+        if self._home_dir:
+            _precreate_nested_mountpoints(self._home_dir, all_run_args)
         mount_fingerprint = hashlib.sha256(
             json.dumps(
                 {

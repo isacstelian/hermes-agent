@@ -2623,3 +2623,36 @@ def test_persistent_home_precreates_credential_file_mountpoint(
     mountpoint = persistent_sandbox / ".hermes/google/token.json"
     assert mountpoint.is_file()
     assert mountpoint.read_bytes() == b""
+
+
+def test_mountpoint_precreation_failure_does_not_block_startup(
+    persistent_sandbox, caplog
+):
+    persistent_sandbox.mkdir(parents=True)
+    (persistent_sandbox / ".hermes").write_text("in the way", encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING):
+        env = _make_dummy_env(persistent_filesystem=True, task_id="t1343")
+
+    assert env._container_id == "fake-container-id"
+    assert "could not pre-create mountpoint /root/.hermes/skills" in caplog.text
+
+
+def test_precreate_nested_mountpoints_stays_inside_the_sandbox_home(tmp_path):
+    home, outside, source = (tmp_path / name for name in ("home", "outside", "source"))
+    for directory in (home, outside, source):
+        directory.mkdir()
+    (home / "link").symlink_to(outside, target_is_directory=True)
+
+    docker_env._precreate_nested_mountpoints(str(home), [
+        "--mount", f"type=bind,source={source},target=/root/bind/dir",
+        "--mount=type=volume,source=pip-cache,dst=/root/.cache/pip",
+        "-v", "npm-cache:/root/.npm:rw",
+        "-v", f"{source}:/workspace",
+        "-v", f"{source}:/root/../outside/dotdot",
+        "-v", f"{source}:/root/link/escaped",
+    ])
+
+    created = {path.relative_to(home).as_posix() for path in home.rglob("*")}
+    assert created == {"link", "bind", "bind/dir", ".cache", ".cache/pip", ".npm"}
+    assert list(outside.iterdir()) == []
