@@ -223,27 +223,27 @@ DEFAULT_EUR_PER_IMAGE = {
 def _configured_fal_quality() -> Optional[str]:
     """``image_gen.fal.quality`` when set; the payload whitelist keeps it to models that accept it."""
     try:
-        from hermes_cli.config import load_config
+        from hermes_cli.config import load_config  # health: allow PLC0415 -- lazy import: tools/ loads without the gateway and CLI packages, like the existing load_config import in this file; agenti-hermes-imac#1431
         img_cfg = (load_config() or {}).get("image_gen")
         fal_cfg = img_cfg.get("fal") if isinstance(img_cfg, dict) else None
         value = fal_cfg.get("quality") if isinstance(fal_cfg, dict) else None
         if isinstance(value, str) and value.strip():
             return value.strip()
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- optional quality hint: on a config read failure fal keeps its default quality (logged at debug); agenti-hermes-imac#1431
         logger.debug("Could not load image_gen.fal.quality from config: %s", exc)
     return None
 
 
-def _image_budget_settings() -> Optional[Dict[str, Any]]:
+def _image_budget_settings() -> Optional[dict[str, Any]]:
     """The media budget for images, or None when it is off.
 
     Off unless ``media_budget.image.enabled`` is true, so profiles without the block keep
     today's behaviour (no ledger, no cap).
     """
     try:
-        from hermes_cli.config import load_config
+        from hermes_cli.config import load_config  # health: allow PLC0415 -- lazy import: tools/ loads without the gateway and CLI packages, like the existing load_config import in this file; agenti-hermes-imac#1431
         budget_cfg = (load_config() or {}).get("media_budget") or {}
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- on a config read failure the image budget is off, as for a profile without the block (logged at debug); agenti-hermes-imac#1431
         logger.debug("Could not load media_budget from config: %s", exc)
         return None
     image_cfg = budget_cfg.get("image") if isinstance(budget_cfg, dict) else None
@@ -264,23 +264,23 @@ def _image_budget_settings() -> Optional[Dict[str, Any]]:
     }
 
 
-def _eur_per_image(prices: Dict[str, float], model_id: str) -> float:
+def _eur_per_image(prices: dict[str, float], model_id: str) -> float:
     return float(prices.get(model_id, prices.get("default", DEFAULT_EUR_PER_IMAGE["default"])))
 
 
-def _image_usage_identity() -> Dict[str, Any]:
+def _image_usage_identity() -> dict[str, Any]:
     """Who asked for the image: profile plus the gateway session; ``cli`` outside a gateway."""
     try:
-        from gateway.session_context import get_session_env
+        from gateway.session_context import get_session_env  # health: allow PLC0415 -- lazy import: tools/ loads without the gateway and CLI packages, like the existing load_config import in this file; agenti-hermes-imac#1431
         platform = get_session_env("HERMES_SESSION_PLATFORM", "").strip()
         chat_id = get_session_env("HERMES_SESSION_CHAT_ID", "").strip()
         user_id = get_session_env("HERMES_SESSION_USER_ID", "").strip()
-    except Exception:
+    except Exception:  # health: allow BLE001 -- the session only labels ledger rows; on failure the row says cli; agenti-hermes-imac#1431
         platform = chat_id = user_id = ""
     try:
-        from hermes_cli.profiles import get_active_profile_name
+        from hermes_cli.profiles import get_active_profile_name  # health: allow PLC0415 -- lazy import: tools/ loads without the gateway and CLI packages, like the existing load_config import in this file; agenti-hermes-imac#1431
         profile = get_active_profile_name() or "default"
-    except Exception:
+    except Exception:  # health: allow BLE001 -- the profile name only labels ledger rows; on failure the row says 'default'; agenti-hermes-imac#1431
         profile = "default"
     return {"profile": profile, "platform": platform or "cli",
             "chat_id": chat_id or None, "user_id": user_id or None}
@@ -299,12 +299,12 @@ def _fal_job_definitely_failed(exc: BaseException) -> bool:
     return status in (400, 422)
 
 
-def _settle_image_usage(budget_settings: Optional[Dict[str, Any]], row_id: Optional[int], **values: Any) -> None:
+def _settle_image_usage(budget_settings: Optional[dict[str, Any]], row_id: Optional[int], **values: Any) -> None:
     """Write the final ledger row; a ledger failure never blocks the image."""
     if budget_settings is None or row_id is None:
         return
     try:
-        from gateway.media_budget import update_usage
+        from gateway.media_budget import update_usage  # health: allow PLC0415 -- lazy import: tools/ loads without the gateway and CLI packages, like the existing load_config import in this file; agenti-hermes-imac#1431
         update_usage(budget_settings["ledger_path"], row_id, provider="fal", **values)
     except Exception:
         logger.warning("Could not update image usage row %s", row_id, exc_info=True)
@@ -659,7 +659,7 @@ def image_generate_tool(
             model_id, meta, prompt, aspect_ratio, seed,
             {k: v for k, v in overrides.items() if v is not None}, source_images)
         if budget_settings is not None:
-            from gateway.media_budget import reserve_usage
+            from gateway.media_budget import reserve_usage  # health: allow PLC0415 -- lazy import: tools/ loads without the gateway and CLI packages, like the existing load_config import in this file; agenti-hermes-imac#1431
             try:
                 requested_images = max(1, int(arguments.get("num_images") or 1))
             except (TypeError, ValueError):
