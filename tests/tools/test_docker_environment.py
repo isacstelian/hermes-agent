@@ -2551,3 +2551,108 @@ def test_sandbox_terminal_output_cache_is_read_only(tmp_path, monkeypatch):
     assert f"{tmp_path}/cache/terminal-output:{target}:ro" in run
     assert not any(arg.endswith(f":{target}") or arg.endswith(f":{target}:rw")
                    for arg in run)
+
+
+def _capture_nested_mountpoints(monkeypatch, home):
+    """Record, at ``docker run -d`` time, the host path behind every ``/root/`` mount.
+
+    Returns ``{container_target: owned_by_this_user}``. A mountpoint missing at
+    that moment is one the Docker daemon would create itself, as root.
+    """
+    inner = docker_env.subprocess.run
+    at_run = {}
+
+    def _snapshot(cmd, **kwargs):
+        if isinstance(cmd, list) and cmd[1:3] == ["run", "-d"]:
+            for flag, spec in zip(cmd, cmd[1:]):
+                target = spec.split(":")[1] if flag == "-v" else ""
+                if target.startswith("/root/"):
+                    path = home / target.removeprefix("/root/")
+                    at_run[target] = path.exists() and path.stat().st_uid == os.getuid()
+        return inner(cmd, **kwargs)
+
+    monkeypatch.setattr(docker_env.subprocess, "run", _snapshot)
+    return at_run
+
+
+@pytest.fixture
+def persistent_sandbox(monkeypatch, tmp_path):
+    """Isolated HERMES_HOME (with skills) and sandbox root; yields the sandbox home."""
+    hermes_home = tmp_path / "hermes"
+    (hermes_home / "skills").mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    monkeypatch.setenv("TERMINAL_SANDBOX_DIR", str(tmp_path / "sandboxes"))
+    monkeypatch.setattr(docker_env, "find_docker", lambda: "/usr/bin/docker")
+    _mock_subprocess_run(monkeypatch)
+    return tmp_path / "sandboxes" / "docker" / "t1343" / "home"
+
+
+def test_persistent_home_precreates_nested_mountpoints_as_host_user(
+    monkeypatch, persistent_sandbox
+):
+    """Mountpoints under /root must exist, owned by us, before the daemon runs.
+
+    Otherwise dockerd creates them root:root and a ``--user`` container cannot
+    write beside them (e.g. ``/root/.hermes/cache/citations``).
+    """
+    at_run = _capture_nested_mountpoints(monkeypatch, persistent_sandbox)
+
+    _make_dummy_env(persistent_filesystem=True, task_id="t1343")
+
+    assert "/root/.hermes/cache/documents" in at_run
+    assert "/root/.hermes/skills" in at_run
+    assert all(at_run.values()), sorted(t for t, ok in at_run.items() if not ok)
+
+
+def test_persistent_home_precreates_credential_file_mountpoint(
+    monkeypatch, tmp_path, persistent_sandbox
+):
+    """A file mount needs an empty file, not a directory, as its mountpoint."""
+    token = tmp_path / "token.json"
+    token.write_text("host-only", encoding="utf-8")
+    target = "/root/.hermes/google/token.json"
+    monkeypatch.setattr(
+        "tools.credential_files.get_credential_file_mounts",
+        lambda: [{"host_path": str(token), "container_path": target}],
+    )
+    at_run = _capture_nested_mountpoints(monkeypatch, persistent_sandbox)
+
+    _make_dummy_env(persistent_filesystem=True, task_id="t1343")
+
+    assert at_run[target]
+    mountpoint = persistent_sandbox / ".hermes/google/token.json"
+    assert mountpoint.is_file()
+    assert mountpoint.read_bytes() == b""
+
+
+def test_mountpoint_precreation_failure_does_not_block_startup(
+    persistent_sandbox, caplog
+):
+    persistent_sandbox.mkdir(parents=True)
+    (persistent_sandbox / ".hermes").write_text("in the way", encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING):
+        env = _make_dummy_env(persistent_filesystem=True, task_id="t1343")
+
+    assert env._container_id == "fake-container-id"
+    assert "could not pre-create mountpoint /root/.hermes/skills" in caplog.text
+
+
+def test_precreate_nested_mountpoints_stays_inside_the_sandbox_home(tmp_path):
+    home, outside, source = (tmp_path / name for name in ("home", "outside", "source"))
+    for directory in (home, outside, source):
+        directory.mkdir()
+    (home / "link").symlink_to(outside, target_is_directory=True)
+
+    docker_env._precreate_nested_mountpoints(str(home), [
+        "--mount", f"type=bind,source={source},target=/root/bind/dir",
+        "--mount=type=volume,source=pip-cache,dst=/root/.cache/pip",
+        "-v", "npm-cache:/root/.npm:rw",
+        "-v", f"{source}:/workspace",
+        "-v", f"{source}:/root/../outside/dotdot",
+        "-v", f"{source}:/root/link/escaped",
+    ])
+
+    created = {path.relative_to(home).as_posix() for path in home.rglob("*")}
+    assert created == {"link", "bind", "bind/dir", ".cache", ".cache/pip", ".npm"}
+    assert list(outside.iterdir()) == []
