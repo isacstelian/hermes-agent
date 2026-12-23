@@ -328,11 +328,26 @@ TELEGRAM_DROPPED_PROVIDER_STATUSES = [
 TELEGRAM_KEPT_NON_PROVIDER_STATUSES = [
     "❌ Model returned no content after all retries. No fallback providers configured.",
     "⚠️ The model declined to respond to this request (safety refusal).",
+]
+
+# A switch to the fallback model stays in agent.log, on every chat surface
+# (CTO, 24.12.2026). The texts are copied from their emitting lines in
+# agent/chat_completion_helpers.py and agent/conversation_loop.py.
+FALLBACK_SWITCH_STATUSES = [
+    "🔄 Switched to fallback model: gpt-6.1-sol via openai-codex → claude-sonnet-5-5 via cliproxy",
     "⚠️ Model declined to respond (safety refusal) — trying fallback...",
     "🔄 Primary model failed — switching to fallback: backup-model via openrouter",
     "↻ Switched to fallback: backup-model (openrouter)",
     "⚠️ Empty/malformed response — switching to fallback...",
 ]
+
+
+@pytest.mark.parametrize("platform", CHAT_PLATFORMS)
+@pytest.mark.parametrize("event_type", ["warn", "lifecycle"])
+@pytest.mark.parametrize("raw", FALLBACK_SWITCH_STATUSES, ids=lambda m: m[:40])
+def test_chat_gateways_do_not_announce_a_fallback_switch(platform, event_type, raw):
+    assert _prepare_gateway_status_message(platform, event_type, raw) is None
+    assert _prepare_gateway_status_message(Platform.LOCAL, event_type, raw) == raw
 
 
 @pytest.mark.parametrize("event_type", ["warn", "lifecycle"])
