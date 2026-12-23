@@ -347,3 +347,18 @@ def test_an_unreadable_budget_refuses_before_fal_is_called(tool, monkeypatch):
     assert out["error_type"] == "budget_unreadable"
     assert tool._test_state["calls"] == []
     assert not tool._test_state["ledger"].exists()
+
+
+@pytest.mark.parametrize("fallback", [{}, {"media_budget": {"monthly_eur": 150, "image": {"enabled": True}}}])
+def test_a_config_served_as_a_failed_read_refuses_the_image(tool, monkeypatch, fallback):
+    """load_config serves defaults or a last good copy instead of raising: both refuse, fail closed."""
+    from hermes_cli.config_read_errors import FailedConfigRead
+
+    _budget(tool._test_state)
+    monkeypatch.setattr("hermes_cli.config.load_config",
+                        lambda: FailedConfigRead(fallback, error=PermissionError("config.yaml")))
+    out = json.loads(tool.image_generate_tool(prompt="x"))
+    assert out["success"] is False
+    assert out["error_type"] == "budget_unreadable"
+    assert tool._test_state["calls"] == []
+    assert not tool._test_state["ledger"].exists()

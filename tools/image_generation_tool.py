@@ -7,6 +7,7 @@ keys. Clarity upscaling is strictly per-call opt-in: default-on degraded text/CJ
 """
 
 from hermes_constants import get_hermes_home
+from hermes_cli.config_read_errors import FailedConfigRead
 from terminal_backends.artifacts.bridge import ArtifactBridge
 import json
 import logging
@@ -244,12 +245,17 @@ def _image_budget_settings() -> Optional[dict[str, Any]]:
     Off unless ``media_budget.image.enabled`` is true, so profiles without the block keep
     today's behaviour (no ledger, no cap). A config that cannot be read raises
     ImageBudgetUnreadable: a paid call must not go out uncapped because of a read error.
+    ``load_config`` rarely raises for that; it serves a ``FailedConfigRead`` (last good copy
+    or the defaults, which carry no image budget), so that counts as unreadable too.
     """
     try:
         from hermes_cli.config import load_config  # health: allow PLC0415 -- lazy so a test's patch of hermes_cli.config.load_config reaches this call, like the existing load_config import in this file; agenti-hermes-imac#1431
-        budget_cfg = (load_config() or {}).get("media_budget") or {}
-    except Exception as exc:  # health: allow BLE001 -- fails closed: re-raised as ImageBudgetUnreadable, the caller refuses the image and logs the traceback; agenti-hermes-imac#1431
+        cfg = load_config()
+    except Exception as exc:
         raise ImageBudgetUnreadable("media_budget could not be read") from exc
+    if isinstance(cfg, FailedConfigRead):  # checked before `or {}`: an empty fallback is falsy
+        raise ImageBudgetUnreadable("config.yaml could not be read") from cfg.read_error
+    budget_cfg = (cfg or {}).get("media_budget") or {}
     image_cfg = budget_cfg.get("image") if isinstance(budget_cfg, dict) else None
     if not isinstance(image_cfg, dict) or not image_cfg.get("enabled"):
         return None
