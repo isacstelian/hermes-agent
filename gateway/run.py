@@ -21521,8 +21521,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     list_active_loops,
                 )
 
+                # Off-loop: the scan waits for the state.db lock and the disk.
+                # Run inline, a stalled disk froze the loop until the liveness
+                # watchdog restarted the gateway (exit 75).
+                active_loops = await self._run_in_executor_with_context(
+                    list_active_loops
+                )
                 now = time.time()
-                for sid, state in list_active_loops():
+                for sid, state in active_loops:
                     if state.awaiting_response or now < state.next_due_at:
                         continue
                     route = state.route or {}

@@ -270,3 +270,54 @@ def test_heartbeat_write_is_awaited_so_a_frozen_loop_still_goes_stale():
         "the heartbeat write is fire-and-forget; a frozen loop would keep the "
         "file fresh and the staleness signal would be lost"
     )
+
+
+def test_loop_wakeup_scan_does_not_block_the_loop():
+    """The ``/loop`` scan reads state.db every 15 s, so it must wait off the loop.
+
+    On 2026-12-23 three gateways were restarted by the liveness watchdog with
+    the main thread parked in ``SessionDB.list_meta_prefix``, called from
+    ``_loop_wakeup_watcher`` while the disk was stalled.
+    """
+    from gateway.run import GatewayRunner
+
+    block_s = 0.30
+    scan_threads: list[int] = []
+    scanning = threading.Event()
+
+    def slow_scan():
+        scan_threads.append(threading.get_ident())
+        scanning.set()
+        time.sleep(block_s)
+        runner._running = False
+        return []
+
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner._running = True
+    runner.adapters = {}
+    real_sleep = asyncio.sleep
+
+    async def short_sleep(delay, *args):
+        await real_sleep(min(delay, 0.02))
+
+    async def scenario() -> int:
+        ticks = 0
+        watcher = asyncio.create_task(runner._loop_wakeup_watcher(interval=0.01))
+        while not watcher.done():
+            await real_sleep(0.02)
+            if scanning.is_set() and not watcher.done():
+                ticks += 1
+        await watcher
+        return ticks
+
+    try:
+        with (
+            patch("hermes_cli.loops.list_active_loops", slow_scan),
+            patch("gateway.run.asyncio.sleep", short_sleep),
+        ):
+            ticks = asyncio.run(asyncio.wait_for(scenario(), timeout=10.0))
+    finally:
+        runner._shutdown_executor()
+
+    assert scan_threads and threading.get_ident() not in scan_threads
+    assert ticks >= 5, "the loop made only %d tick(s) during the /loop scan" % ticks
