@@ -34,7 +34,7 @@ def _default_path() -> Path:
     try:
         from hermes_constants import get_hermes_home
         home = Path(get_hermes_home())
-    except Exception:
+    except Exception:  # health: allow BLE001 -- path lookup only: a failed HERMES_HOME lookup falls back to a ledger in the working directory; agenti-hermes-imac#1431
         return Path("media-usage.sqlite")
     if home.parent.name == "profiles":
         return home.parent.parent / "shared" / "media-usage.sqlite"

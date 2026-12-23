@@ -3241,6 +3241,7 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
             logger.warning("[%s] MarkdownV2 parse failed, falling back to plain text: %s", self.name, md_error)
             return await send(_strip_mdv2(chunk), None)
 
+    # health: allow CC -- the listen-button markup on the last chunk adds 3 decision points (19 -> 22); agenti-hermes-imac#1431
     async def _send_chunk_with_retries(
         self, chat_id: str, chunk: str, index: int, reply_to: Optional[str], metadata: Optional[dict[str, Any]],
         thread_id: Optional[str], used_thread_fallback: bool, error_types: tuple, last_index: Optional[int] = None):
@@ -3394,7 +3395,7 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
         try:
             from hermes_cli.config import load_config
             return load_config().get("tts") or {}
-        except Exception:
+        except Exception:  # health: allow BLE001 -- config read for an optional button: on failure the button stays off and the reply still goes out; agenti-hermes-imac#1431
             return {}
 
     def _listen_button_config(self) -> dict[str, Any]:
@@ -3414,7 +3415,7 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
         try:
             from hermes_cli.config import load_config
             cfg = load_config().get("media_budget") or {}
-        except Exception:
+        except Exception:  # health: allow BLE001 -- on a config read failure the budget uses its defaults (150 EUR, standard rates) instead of blocking the reply; agenti-hermes-imac#1431
             cfg = {}
         path = str(cfg.get("ledger_path") or "")
         if not path:
@@ -3438,7 +3439,7 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
         try:
             from hermes_cli.profiles import get_active_profile_name
             return get_active_profile_name() or "default"
-        except Exception:
+        except Exception:  # health: allow BLE001 -- the profile name only labels ledger rows; on failure the row says 'default'; agenti-hermes-imac#1431
             return "default"
 
     def _listen_markup(self, token: str):
@@ -3843,6 +3844,7 @@ class TelegramAdapter(MediaRetryMixin, TelegramContactMixin, TelegramHeldInbound
         except Exception:
             logger.warning("[%s] listen-button markup update failed", self.name, exc_info=True)
 
+    # health: allow CC -- the listen-button markup on the final edit adds 6 decision points (20 -> 26); agenti-hermes-imac#1431
     async def edit_message(
         self, chat_id: str, message_id: str, content: str, *, finalize: bool = False, metadata: Optional[dict[str, Any]] = None,
    ) -> SendResult:

@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- media_budget defaults (+5 lines); agenti-hermes-imac#1431
 """Default configuration data for Hermes Agent: DEFAULT_CONFIG and OPTIONAL_ENV_VARS.
 
 Pure-data leaf module — must not import from hermes_cli.config. Comments are the user-facing
