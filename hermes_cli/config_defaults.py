@@ -1558,6 +1558,12 @@ DEFAULT_CONFIG = {
             "voice_id": "pNInz6obpgDQGcFmaJgB",  # Adam
             "model_id": "eleven_multilingual_v2",
         },
+        "listen_button": {
+            "enabled": False,
+            "label": "🔊 Ascultă",
+            "disable_auto_tts": True,
+            "fallback_provider": "edge",
+        },
         "openai": {
             "model": "gpt-4o-mini-tts",
             "voice": "alloy",
@@ -1705,6 +1711,17 @@ DEFAULT_CONFIG = {
         # voice chat instead of being sent to the agent. Case-insensitive,
         # surrounding punctuation ignored. Set [] to disable.
         "stop_phrases": ["stop"],
+    },
+
+    # Shared billable media budget. Disabled behavior is preserved by the
+    # optional listen button above and by the zero-cost default ledger.
+    "media_budget": {
+        "ledger_path": "",
+        "monthly_eur": 150,
+        "audio": {
+            "credits_per_char": 0.25,
+            "eur_per_credit": 0.000145,
+        },
     },
 
     # "Hey Hermes" hands-free wake word. Always-on, on-device hotword

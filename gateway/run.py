@@ -20545,6 +20545,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 )
                 response = ""
 
+            # Explicit marker consumed by the Telegram adapter. It is set only
+            # for a successful final agent turn, never for slash commands,
+            # ephemeral notices, errors, or progress messages.
+            event._final_agent_response_success = bool(
+                response and not agent_result.get("failed") and not _intentional_silence
+            )
+
             # Auto voice reply: send TTS audio before the text response
             _already_sent = bool(agent_result.get("already_sent"))
             # Skip when streaming TTS already delivered audio for this turn (#60671).
@@ -21840,6 +21847,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if not response or response.startswith("Error:"):
             return False
 
+        try:
+            from hermes_cli.config import load_config as _load_voice_cfg
+            _listen = ((_load_voice_cfg().get("tts") or {}).get("listen_button") or {})
+            if source.platform == Platform.TELEGRAM and _listen.get("enabled") and _listen.get("disable_auto_tts", True):
+                return False
+        except Exception:
+            pass
+
         chat_id = event.source.chat_id
         voice_key = self._voice_key(event.source.platform, chat_id)
         voice_mode = self._voice_mode.get(voice_key)
@@ -22213,6 +22228,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if not text_already_delivered:
             text_content = _strip_response_attachments_for_direct_send(response, adapter)
             if text_content:
+                if getattr(adapter, "_listen_button_metadata", None):
+                    _button_meta = adapter._listen_button_metadata(text_content, MessageEvent(text="", source=source, message_id=event_message_id))
+                    if _button_meta:
+                        metadata = {**(metadata or {}), **_button_meta}
                 await adapter.send(
                     source.chat_id,
                     text_content,
@@ -29666,6 +29685,27 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             "Failed to edit streamed message for session %s: %s",
                             session_key or "?", _edit_err,
                         )
+
+        # Streaming bypasses BasePlatformAdapter's final-send path. Attach the
+        # listen keyboard only after the final edit, on the last visible bubble.
+        if (
+            isinstance(response, dict)
+            and response.get("already_sent")
+            and not response.get("failed")
+            and _sc is not None
+            and getattr(source.platform, "value", source.platform) == "telegram"
+        ):
+            _listen_attach = getattr(getattr(_sc, "adapter", None), "_attach_listen_button", None)
+            _stream_message_ids = getattr(_sc, "_last_message_ids", None) or []
+            _stream_message_id = _stream_message_ids[-1] if _stream_message_ids else getattr(_sc, "message_id", None)
+            if callable(_listen_attach) and _stream_message_id:
+                try:
+                    await _listen_attach(
+                        source.chat_id, _stream_message_id, response.get("final_response") or "",
+                        thread_id=source.thread_id, user_id=source.user_id,
+                    )
+                except Exception:
+                    logger.debug("stream listen button attachment failed", exc_info=True)
 
         # Schedule deletion of tracked temporary progress bubbles after the
         # final response lands. Failed runs skip this so bubbles remain as

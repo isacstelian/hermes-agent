@@ -224,6 +224,7 @@ class GatewayStreamConsumer:
         # turn-final payload for multi-message deliveries (#78541).
         self._stream_ledger = ""
         self._message_id: Optional[str] = None
+        self._last_message_ids: list[str] = []
         # Wall-clock timestamp (time.monotonic) when ``_message_id`` was
         # first assigned from a successful first-send.  Used by the
         # fresh-final logic to detect long-lived previews whose edit
@@ -589,6 +590,7 @@ class GatewayStreamConsumer:
         self._fallback_prefix = ""
         self._fallback_preserve_partial_messages = False
         self._segment_preview_message_ids = set()
+        self._last_message_ids = []
         # #29346: a tool/segment boundary means what we delivered was an interim
         # preamble, not the final answer — clear the flags so a premature setter
         # can't fool the gateway. Safe: got_done returns before any reset, and
@@ -1288,6 +1290,8 @@ class GatewayStreamConsumer:
             )
             if result.success and result.message_id:
                 self._message_id = str(result.message_id)
+                raw_ids = (result.raw_response or {}).get("message_ids") if isinstance(getattr(result, "raw_response", None), dict) else None
+                self._last_message_ids = [str(mid) for mid in (raw_ids or [result.message_id])]
                 self._track_preview_ids_from_result(result)
                 self._already_sent = True
                 self._last_sent_text = text
@@ -1533,6 +1537,9 @@ class GatewayStreamConsumer:
             sent_any_chunk = True
             last_successful_chunk = chunk
             last_message_id = result.message_id or last_message_id
+            raw_ids = (result.raw_response or {}).get("message_ids") if isinstance(getattr(result, "raw_response", None), dict) else None
+            if raw_ids:
+                self._last_message_ids = [str(mid) for mid in raw_ids]
             # Each fallback chunk is a fresh platform message — notify
             # so any stale tool-progress bubble gets closed off.
             self._notify_new_message()

@@ -3533,6 +3533,13 @@ class BasePlatformAdapter(ABC):
           2. Explicit ``/voice off`` → never fire.
           3. Fall back to the global ``voice.auto_tts`` config default.
         """
+        try:
+            from hermes_cli.config import load_config
+            listen = (load_config().get("tts") or {}).get("listen_button") or {}
+            if self.platform == Platform.TELEGRAM and listen.get("enabled") and listen.get("disable_auto_tts", True):
+                return False
+        except Exception:
+            pass
         if chat_id in self._auto_tts_enabled_chats:
             return True
         if chat_id in self._auto_tts_disabled_chats:
@@ -4604,7 +4611,7 @@ class BasePlatformAdapter(ABC):
             "[%s] send_voice fallback: native audio send unavailable for %s",
             self.name, audio_path,
         )
-        text = "⚠️ Couldn't deliver the audio attachment."
+        text = "⚠️ Nu am putut trimite audio-ul."
         if caption:
             text = f"{caption}\n{text}"
         return await self.send(chat_id=chat_id, content=text, reply_to=reply_to, metadata=metadata)
@@ -4805,7 +4812,7 @@ class BasePlatformAdapter(ABC):
         ext = Path(media_path).suffix.lower()
         _VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp"}
         if is_voice or should_send_media_as_audio(self.platform, ext, is_voice=is_voice):
-            text = "⚠️ Couldn't deliver the audio attachment."
+            text = "⚠️ Nu am putut trimite audio-ul."
         elif ext in _VIDEO_EXTS:
             text = "⚠️ Couldn't deliver the video attachment."
         else:
@@ -6681,6 +6688,21 @@ class BasePlatformAdapter(ABC):
                 # metadata stays unmarked and progress bubbles remain
                 # thread-strict.
                 _final_thread_metadata = _mark_notify_metadata(_thread_metadata)
+                # Telegram's on-demand listen button belongs only to the final
+                # textual answer. The adapter stores the cleaned payload and
+                # adds the keyboard to the last message it sends.
+                if (
+                    self.platform == Platform.TELEGRAM
+                    and text_content
+                    and getattr(event, "_final_agent_response_success", False)
+                ):
+                    _listen_meta = getattr(self, "_listen_button_metadata", None)
+                    if callable(_listen_meta):
+                        _button_meta = _listen_meta(text_content, event)
+                        if _button_meta:
+                            _final_thread_metadata = {
+                                **(_final_thread_metadata or {}), **_button_meta,
+                            }
 
                 # Auto-TTS: if voice message, generate audio FIRST (before sending text)
                 # Gated via ``_should_auto_tts_for_chat``: fires when the chat has
