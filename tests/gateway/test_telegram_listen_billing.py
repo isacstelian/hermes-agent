@@ -20,7 +20,7 @@ from plugins.platforms.telegram.listen_button import ListenButtonStore
 
 
 def _patch_elevenlabs(monkeypatch, *, failing_chunk=None):
-    import tools.tts_tool as tts_tool
+    from tools import tts_tool
 
     calls = []
 
@@ -124,7 +124,7 @@ async def test_the_cap_message_says_when_audio_comes_back(tmp_path, monkeypatch)
 
 @pytest.mark.asyncio
 async def test_a_later_exception_does_not_erase_the_billed_cost(tmp_path, monkeypatch):
-    import gateway.media_budget as media_budget
+    from gateway import media_budget
 
     adapter, ledger, token = _listen_adapter(tmp_path, monkeypatch, tts_results=[
         {"success": False, "provider": "elevenlabs", "error": "chunk 2: 429", "billed_chars": 4},
@@ -147,7 +147,7 @@ async def test_a_later_exception_does_not_erase_the_billed_cost(tmp_path, monkey
 
 @pytest.mark.asyncio
 async def test_a_locked_ledger_update_does_not_stop_the_voice(tmp_path, monkeypatch):
-    import gateway.media_budget as media_budget
+    from gateway import media_budget
 
     audio = tmp_path / "voice.ogg"
     audio.write_bytes(b"audio")
