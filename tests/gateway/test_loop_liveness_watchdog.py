@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import pathlib
 import inspect
+import subprocess
+import sys
 import threading
 import time
 from unittest.mock import MagicMock, patch
@@ -321,3 +324,72 @@ def test_loop_wakeup_scan_does_not_block_the_loop():
 
     assert scan_threads and threading.get_ident() not in scan_threads
     assert ticks >= 5, "the loop made only %d tick(s) during the /loop scan" % ticks
+
+
+_BLOCKED_DISK_PROCESS = """
+import asyncio, os, sys, time
+
+import hermes_cli.loops
+from gateway import shutdown_watchdog
+from gateway.run import GatewayRunner
+from hermes_state import SessionDB
+
+BLOCK_S = 3.0
+real_sleep = asyncio.sleep
+
+
+async def main(case):
+    if case == "heartbeat":
+        # Only the heartbeat's write stalls. The guard records its exit with an
+        # fsync too, and stalling that one would let the loop finish first.
+        real_fsync, stalls = os.fsync, iter([BLOCK_S])
+
+        def blocked_fsync(fd):
+            time.sleep(next(stalls, 0))
+            real_fsync(fd)
+
+        os.fsync = blocked_fsync
+        work = shutdown_watchdog.loop_heartbeat_forever(
+            interval_s=60.0, should_continue=lambda: False
+        )
+    else:
+        runner = GatewayRunner.__new__(GatewayRunner)
+        runner._running, runner.adapters = True, {}
+
+        def blocked_read(_db, _prefix):
+            time.sleep(BLOCK_S)
+            runner._running = False
+            return []
+
+        SessionDB.list_meta_prefix = blocked_read
+        asyncio.sleep = lambda delay, *a: real_sleep(min(delay, 0.01), *a)
+        work = runner._loop_wakeup_watcher(interval=0.01)
+    # The real guard, with a budget of about a second: a third of the stall.
+    guard = shutdown_watchdog.start_loop_liveness_watchdog(
+        asyncio.get_running_loop(), probe_interval=0.05, probe_timeout=0.3
+    )
+    started = time.monotonic()
+    await work
+    guard.stop()
+    print("alive after", "%.1f" % (time.monotonic() - started))
+
+
+asyncio.run(main(sys.argv[1]))
+"""
+
+
+@pytest.mark.parametrize("case", ["heartbeat", "loop_scan"])
+def test_process_survives_a_blocked_disk(case, tmp_path):
+    """A real process keeps running while the disk blocks past the guard's budget.
+
+    The two cases are the stacks of 2026-12-23, 04:27 and 03:35. Before the
+    fixes the guard ended the process with exit code 75.
+    """
+    root = pathlib.Path(__file__).resolve().parents[2]
+    env = {**os.environ, "HERMES_HOME": str(tmp_path), "PYTHONPATH": str(root)}
+    done = subprocess.run(
+        [sys.executable, "-c", _BLOCKED_DISK_PROCESS, case],
+        cwd=root, env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert float(done.stdout.split()[-1]) >= 3.0, "the disk was never blocked"
