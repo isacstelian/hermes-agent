@@ -105,6 +105,14 @@ def _make_slow_agent(**kwargs):
     return mock_agent, ready, interrupted
 
 
+async def _wait_for_run_exit(adapter, run_id, timeout=10.0):
+    """Wait (bounded) until the run's task has finished and released its state."""
+    deadline = time.monotonic() + timeout
+    while run_id in adapter._active_run_tasks and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    assert run_id not in adapter._active_run_tasks
+
+
 @pytest.fixture
 def adapter():
     return _make_adapter()
@@ -425,7 +433,7 @@ class TestStartRun:
                 )
                 first_payload = await first.json()
                 assert first.status == 202
-                assert agent_ready.wait(timeout=3.0)
+                assert await asyncio.to_thread(agent_ready.wait, 3.0)
 
                 retry = await cli.post(
                     "/v1/runs",
@@ -562,7 +570,7 @@ class TestStartRun:
                 assert data["session_id"] == "crisp-session"
                 assert resp.headers["X-Hermes-Session-Id"] == "crisp-session"
                 run_id = data["run_id"]
-                assert agent_ready.wait(timeout=3.0)
+                assert await asyncio.to_thread(agent_ready.wait, 3.0)
 
                 request_headers = {
                     "Authorization": "Bearer sk-secret",
@@ -913,6 +921,119 @@ class TestStartRun:
 
 
 # ---------------------------------------------------------------------------
+# POST /v1/runs — the agent is built off the event loop
+# ---------------------------------------------------------------------------
+
+
+class TestAgentBuildOffLoop:
+    @pytest.mark.asyncio
+    async def test_loop_keeps_serving_while_agent_is_built(self, adapter):
+        """A slow agent build must not stall everything else on the loop."""
+        app = _create_runs_app(adapter)
+        build_started = threading.Event()
+        build_finished = threading.Event()
+        ticks_during_build = 0
+        mock_agent = MagicMock()
+        mock_agent.run_conversation.return_value = {"final_response": "done"}
+        mock_agent.session_prompt_tokens = 0
+        mock_agent.session_completion_tokens = 0
+        mock_agent.session_total_tokens = 0
+
+        def _slow_create(**kwargs):
+            build_started.set()
+            time.sleep(2)
+            build_finished.set()
+            return mock_agent
+
+        async def _ticker():
+            nonlocal ticks_during_build
+            while not build_finished.is_set():
+                await asyncio.sleep(0.05)
+                if build_started.is_set() and not build_finished.is_set():
+                    ticks_during_build += 1
+
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_create_agent", side_effect=_slow_create):
+                ticker = asyncio.ensure_future(_ticker())
+                resp = await cli.post("/v1/runs", json={"input": "hello"})
+                assert resp.status == 202
+                run_id = (await resp.json())["run_id"]
+                await asyncio.wait_for(ticker, timeout=10.0)
+                await _wait_for_run_exit(adapter, run_id)
+
+        # ~40 ticks fit in the 2 s build; a blocked loop gets none. The low bar
+        # leaves room for a loaded CI host.
+        assert ticks_during_build >= 10
+        assert adapter._run_statuses[run_id]["status"] == "completed"
+
+    @pytest.mark.asyncio
+    async def test_overlapping_builds_keep_their_own_profile(
+        self, adapter, tmp_path, monkeypatch
+    ):
+        """Two builds in flight together each see only their own profile."""
+        from agent import secret_scope
+        from hermes_constants import get_hermes_home
+
+        homes = {name: tmp_path / name for name in ("profile-a", "profile-b")}
+        for name, home in homes.items():
+            home.mkdir()
+            (home / ".env").write_text(
+                f"OPENROUTER_BASE_URL=https://{name}.example/v1\n", encoding="utf-8"
+            )
+        monkeypatch.setattr("hermes_cli.profiles.get_profile_dir", homes.__getitem__)
+        monkeypatch.setattr(secret_scope, "_MULTIPLEX_ACTIVE", True)
+
+        app = _create_runs_app(adapter)
+        app.middlewares.insert(0, adapter._make_profile_prefix_middleware())
+        app.router.add_post("/p/{profile}/v1/runs", adapter._handle_runs)
+
+        # Neither build proceeds until both have started, so they truly overlap.
+        both_building = threading.Barrier(2)
+        seen = {}
+
+        def _observe_profile():
+            return (
+                str(get_hermes_home()),
+                secret_scope.get_secret("OPENROUTER_BASE_URL"),
+            )
+
+        def _slow_create(*, session_id, **kwargs):
+            before = _observe_profile()
+            both_building.wait(timeout=5)
+            time.sleep(0.5)
+            seen[session_id] = (before, _observe_profile())
+            agent = MagicMock()
+            agent.run_conversation.return_value = {"final_response": "done"}
+            agent.session_prompt_tokens = 0
+            agent.session_completion_tokens = 0
+            agent.session_total_tokens = 0
+            return agent
+
+        with patch.object(
+            adapter,
+            "_resolve_request_profile",
+            side_effect=lambda request: request.match_info.get("profile"),
+        ), patch.object(adapter, "_create_agent", side_effect=_slow_create):
+            async with TestClient(TestServer(app)) as cli:
+                responses = await asyncio.gather(*(
+                    cli.post(
+                        f"/p/{name}/v1/runs",
+                        json={"input": "hello", "session_id": f"session-{name}"},
+                    )
+                    for name in homes
+                ))
+                for resp in responses:
+                    assert resp.status == 202
+                    await _wait_for_run_exit(adapter, (await resp.json())["run_id"])
+
+        expected = {
+            f"session-{name}": (str(home), f"https://{name}.example/v1")
+            for name, home in homes.items()
+        }
+        assert seen == {sid: (view, view) for sid, view in expected.items()}
+
+
+# ---------------------------------------------------------------------------
 # GET /v1/runs/{run_id} — poll run status
 # ---------------------------------------------------------------------------
 
@@ -1104,8 +1225,8 @@ class TestRunEvents:
                 victim_run = (await victim_resp.json())["run_id"]
                 attacker_run = (await attacker_resp.json())["run_id"]
 
-                victim_ready.wait(timeout=3.0)
-                attacker_ready.wait(timeout=3.0)
+                await asyncio.to_thread(victim_ready.wait, 3.0)
+                await asyncio.to_thread(attacker_ready.wait, 3.0)
                 assert auth_adapter._run_approval_sessions[victim_run] == victim_run
                 assert auth_adapter._run_approval_sessions[attacker_run] == attacker_run
                 assert auth_adapter._run_approval_sessions[victim_run] != auth_adapter._run_approval_sessions[attacker_run]
@@ -1197,7 +1318,7 @@ class TestRunLifecycleSweep:
                 start_resp = await cli.post("/v1/runs", json={"input": "hello"})
                 assert start_resp.status == 202
                 run_id = (await start_resp.json())["run_id"]
-                assert agent_ready.wait(timeout=3.0)
+                assert await asyncio.to_thread(agent_ready.wait, 3.0)
 
                 task = adapter._active_run_tasks[run_id]
                 assert isinstance(task, asyncio.Task)
@@ -1254,7 +1375,7 @@ class TestRunLifecycleSweep:
 
                 start_resp = await cli.post("/v1/runs", json={"input": "hello"})
                 run_id = (await start_resp.json())["run_id"]
-                assert agent_ready.wait(timeout=3.0)
+                assert await asyncio.to_thread(agent_ready.wait, 3.0)
                 expired_queue = adapter._run_streams[run_id]
                 stream_delta = mock_create.call_args.kwargs["stream_delta_callback"]
 
@@ -1342,6 +1463,49 @@ class TestStopRun:
                 assert adapter._run_statuses[run_id]["status"] == "cancelled"
 
     @pytest.mark.asyncio
+    async def test_stop_during_agent_creation_prevents_conversation(self, adapter):
+        """A stop that lands while the agent is being built must cancel the run."""
+        app = _create_runs_app(adapter)
+        build_started = threading.Event()
+        build_finished = threading.Event()
+        mock_agent = MagicMock()
+        mock_agent.run_conversation.return_value = {"final_response": "done"}
+        mock_agent.session_prompt_tokens = 0
+        mock_agent.session_completion_tokens = 0
+        mock_agent.session_total_tokens = 0
+
+        def _slow_create(**kwargs):
+            build_started.set()
+            time.sleep(1)
+            build_finished.set()
+            return mock_agent
+
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_create_agent", side_effect=_slow_create):
+                resp = await cli.post("/v1/runs", json={"input": "hello"})
+                run_id = (await resp.json())["run_id"]
+                deadline = time.monotonic() + 5.0
+                while not build_started.is_set() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
+                assert build_started.is_set()
+
+                stop_resp = await cli.post(f"/v1/runs/{run_id}/stop")
+                assert stop_resp.status == 200
+                # The stop was handled mid-build, before an agent was registered.
+                assert not build_finished.is_set()
+
+                events_resp = await cli.get(f"/v1/runs/{run_id}/events")
+                body = await asyncio.wait_for(events_resp.text(), timeout=10.0)
+                await _wait_for_run_exit(adapter, run_id)
+
+        mock_agent.run_conversation.assert_not_called()
+        assert "run.cancelled" in body
+        assert adapter._run_statuses[run_id]["status"] == "cancelled"
+        assert adapter._run_statuses[run_id]["last_event"] == "run.cancelled"
+        assert run_id not in adapter._active_run_agents
+        assert run_id not in adapter._stopping_run_ids
+
+    @pytest.mark.asyncio
     async def test_stop_keeps_uncooperative_executor_tracked_until_exit(self, adapter):
         """Cancelling an asyncio wrapper must not hide its live executor thread."""
         app = _create_runs_app(adapter)
@@ -1367,7 +1531,7 @@ class TestStopRun:
 
                 resp = await cli.post("/v1/runs", json={"input": "hello"})
                 run_id = (await resp.json())["run_id"]
-                assert started.wait(timeout=3)
+                assert await asyncio.to_thread(started.wait, 3)
 
                 stop_resp = await cli.post(f"/v1/runs/{run_id}/stop")
                 assert stop_resp.status == 200
@@ -1404,7 +1568,7 @@ class TestStopRun:
                 run_id = data["run_id"]
 
                 # Wait for agent to start running in the thread
-                agent_ready.wait(timeout=3.0)
+                await asyncio.to_thread(agent_ready.wait, 3.0)
                 await asyncio.sleep(0.1)
 
                 # Verify agent ref is stored
@@ -1496,7 +1660,7 @@ class TestStopRun:
                 data = await resp.json()
                 run_id = data["run_id"]
 
-                agent_ready.wait(timeout=3.0)
+                await asyncio.to_thread(agent_ready.wait, 3.0)
                 await asyncio.sleep(0.1)
 
                 stop_resp = await cli.post(f"/v1/runs/{run_id}/stop")
@@ -1519,7 +1683,7 @@ class TestStopRun:
                 data = await resp.json()
                 run_id = data["run_id"]
 
-                agent_ready.wait(timeout=3.0)
+                await asyncio.to_thread(agent_ready.wait, 3.0)
                 await asyncio.sleep(0.1)
 
                 # Subscribe to events in background
