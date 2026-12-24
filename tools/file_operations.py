@@ -2028,7 +2028,13 @@ class ShellFileOperations(FileOperations):
         write_result = self._atomic_write(path, content)
 
         if write_result.exit_code != 0:
-            return WriteResult(error=f"Failed to write file: {write_result.stdout}")
+            from tools.terminal_hints import no_space_hint
+
+            hint = no_space_hint(write_result.stdout)
+            return WriteResult(error=(
+                f"Failed to write file: {write_result.stdout}"
+                + (f" {hint}" if hint else "")
+            ))
 
         # Bytes written — computed from the exact bytes we just wrote (len
         # matches wc -c) instead of spawning a ``wc -c`` subprocess. The

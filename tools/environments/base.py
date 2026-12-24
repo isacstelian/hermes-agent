@@ -682,6 +682,14 @@ class BaseEnvironment(ABC):
         """Release backend resources (container, instance, connection)."""
         ...
 
+    def _shell_setup_lines(self, *, session_start: bool = False) -> list[str]:
+        """Return backend shell lines to run before each command.
+
+        They run after the snapshot is sourced. *session_start* marks the one
+        bootstrap run per session.
+        """
+        return []
+
     # ------------------------------------------------------------------
     # Session snapshot (init_session)
     # ------------------------------------------------------------------
@@ -767,8 +775,12 @@ class BaseEnvironment(ABC):
         _snap_tmp_template = self._quote_shell_path(self._snapshot_path + ".tmp.XXXXXXXXXX")
         _snap_tmp = '"$__hermes_snap_tmp"'
         snapshot_excluded = self._snapshot_excluded_passthrough_names()
+        setup = "".join(
+            f"{line}\n" for line in self._shell_setup_lines(session_start=True)
+        )
         bootstrap = (
             f"umask 077\n"
+            f"{setup}"
             f"__hermes_snap_tmp=$(mktemp {_snap_tmp_template}) || exit 1\n"
             f"{_export_dump_excluding_session_vars(_snap_tmp, snapshot_excluded)}\n"
             # Dump function definitions, filtering out private (``_``-prefixed)
@@ -937,6 +949,8 @@ class BaseEnvironment(ABC):
             'export AI_AGENT="${AI_AGENT:-hermes-agent}" '
             'HERMES_AGENT="${HERMES_AGENT:-true}"'
         )
+
+        parts.extend(self._shell_setup_lines())
 
         # Preserve bare ``~`` expansion, but rewrite ``~/...`` through
         # ``$HOME`` so suffixes with spaces remain a single shell word.

@@ -53,6 +53,13 @@ _DOCKER_SEARCH_PATHS = [
     "/Applications/Docker.app/Contents/Resources/bin/docker",
 ]
 
+# Default TMPDIR when /root is persistent. /tmp is a 512 MiB RAM disk, which
+# pip, npm and browser downloads fill; this directory is on the sandbox's disk.
+_SANDBOX_TMPDIR = "/root/.hermes-tmp"
+# Entries unchanged for this long are removed when a session starts: unlike
+# /tmp, the directory outlives the container.
+_SANDBOX_TMPDIR_MAX_AGE_DAYS = 10
+
 _docker_executable: Optional[str] = None  # resolved once, cached
 _ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _EGRESS_LABEL_KEY = "hermes-egress"
@@ -1833,6 +1840,29 @@ class DockerEnvironment(BaseEnvironment):
         # Initialize session snapshot inside the container
         self.init_session()
         self._stage_remote_auto_inputs()
+
+    def _shell_setup_lines(self, *, session_start: bool = False) -> list[str]:
+        """Point TMPDIR at the persistent home, unless the user chose another.
+
+        Set per command, not with ``docker run -e``, so containers that already
+        exist get it too and a home that is not writable keeps using /tmp.
+        """
+        if not getattr(self, "_persistent", False):
+            return []
+        tmpdir = shlex.quote(_SANDBOX_TMPDIR)
+        lines = [
+            f'if [ "${{TMPDIR:-{tmpdir}}}" = {tmpdir} ]; then '
+            f"[ -d {tmpdir} ] || mkdir -p -m 700 {tmpdir} 2>/dev/null; "
+            f"if [ -d {tmpdir} ] && [ -w {tmpdir} ]; then export TMPDIR={tmpdir}; "
+            "else unset TMPDIR; fi; fi"
+        ]
+        if session_start:
+            # ctime, not mtime: unpacked archives keep their original mtimes.
+            lines.append(
+                f"( find {tmpdir} -mindepth 1 -ctime +{_SANDBOX_TMPDIR_MAX_AGE_DAYS} "
+                "-delete </dev/null >/dev/null 2>&1 & )"
+            )
+        return lines
 
     def _build_init_env_args(self) -> list[str]:
         """Build -e KEY=VALUE args for injecting host env vars into init_session.

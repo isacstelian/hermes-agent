@@ -311,6 +311,8 @@ Parallel subagents spawned via `delegate_task(tasks=[...])` share this one conta
 - `--pids-limit 256`
 - Size-limited tmpfs for `/tmp` (512MB), `/var/tmp` (256MB), `/run` (64MB)
 
+**Temporary files:** with `container_persistent: true`, commands get `TMPDIR=/root/.hermes-tmp`, which is on the sandbox's disk, so `pip`, `npm` and browser downloads are not limited by the 512MB `/tmp`. Files there that have not changed for 10 days are removed when a session starts. To use another directory, set `TMPDIR` in `docker_env`. To resize `/tmp` itself, add `["--tmpfs", "/tmp:rw,nosuid,size=2g"]` to `docker_extra_args`.
+
 **Credential forwarding:** Env vars listed in `docker_forward_env` are resolved from your shell environment first, then `~/.hermes/.env`. Skills can also declare `required_environment_variables` which are merged automatically.
 
 #### Environment variable overrides

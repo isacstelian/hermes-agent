@@ -125,6 +125,22 @@ def _hint_permission_denied(command: str, output: str) -> Optional[str]:
     )
 
 
+def no_space_hint(output: str) -> Optional[str]:
+    """Return the next step after an ENOSPC error in *output*, or None."""
+    # inotify reports its watch limit with the same errno.
+    if "inotify" in output or not re.search(
+        r"No space left on device|\bENOSPC\b|\[Errno 28\]", output
+    ):
+        return None
+    return (
+        "A disk is full; the path is not missing. Temporary files and the "
+        "destination can be on different disks: run "
+        "`df -h \"${TMPDIR:-/tmp}\" /tmp <destination>` to see which one is full. "
+        "If it is /tmp, delete what you no longer need there or work in a "
+        "directory under your home (`TMPDIR=<that directory> <command>`)."
+    )
+
+
 # Ordered by production frequency — first match wins.
 _OUTPUT_HINTS: list[Callable[[str, str], Optional[str]]] = [
     _hint_gh_unknown_json_field,
@@ -259,12 +275,17 @@ def annotate_failure(command: str, exit_code: int, output: str) -> Optional[str]
         output: Combined stdout/stderr as returned to the model.
 
     Only the first ``_SCAN_CHARS`` characters of output are examined and at
-    most one hint is returned. Returns None for exit_code == 0.
+    most one hint is returned. A full disk is also looked for in the last
+    ``_SCAN_CHARS``: it stops a command midway, after its progress output.
+    Returns None for exit_code == 0.
     """
     if exit_code == 0:
         return None
     window = (output or "")[:_SCAN_CHARS]
     if window:
+        disk_full = no_space_hint(window) or no_space_hint(output[-_SCAN_CHARS:])
+        if disk_full:
+            return disk_full
         for fn in _OUTPUT_HINTS:
             try:
                 hint = fn(command or "", window)
