@@ -33,6 +33,7 @@ import json
 import logging
 import os
 import platform
+import posixpath
 import re
 import secrets
 import shlex
@@ -387,7 +388,7 @@ def _sandbox_failure_hint(stderr_text: str, enabled_tools=None) -> Optional[str]
 
     Production mining (state.db): the top execute_code failure classes are
     hermes_tools import misuse (importing tools that aren't in the sandbox,
-    23x in one window), calling the built-in helpers via import, treating
+    23x in one window), calling the helpers without importing them, treating
     tool results as strings instead of dicts, and importing third-party
     packages that don't exist in the sandbox interpreter. Bounded scan,
     first match wins, never raises.
@@ -402,11 +403,10 @@ def _sandbox_failure_hint(stderr_text: str, enabled_tools=None) -> Optional[str]
         if m:
             missing = m.group(1)
             available = sorted(SANDBOX_ALLOWED_TOOLS & set(enabled_tools or SANDBOX_ALLOWED_TOOLS))
-            builtin = {"json_parse", "shell_quote", "retry"}
-            if missing in builtin:
+            if missing in {"json_parse", "shell_quote", "retry", *available}:
                 return (
-                    f"{missing} is a BUILT-IN helper in the sandbox — no import "
-                    f"needed. Remove it from the import line and call {missing}(...) directly."
+                    f"'{missing}' belongs to hermes_tools, so the generated module "
+                    "did not load completely. Run the same script again."
                 )
             return (
                 f"'{missing}' is not available inside the execute_code sandbox. "
@@ -416,8 +416,8 @@ def _sandbox_failure_hint(stderr_text: str, enabled_tools=None) -> Optional[str]
         m = re.search(r"NameError: name '(json_parse|shell_quote|retry)' is not defined", window)
         if m:
             return (
-                f"{m.group(1)} is built into the generated sandbox module — "
-                "call it directly at module scope without importing it."
+                f"{m.group(1)} is a hermes_tools helper: add "
+                f"`from hermes_tools import {m.group(1)}` to the script."
             )
         m = re.search(r"ModuleNotFoundError: No module named '([\w.]+)'", window)
         if m:
@@ -893,14 +893,39 @@ def _ship_file_to_remote(env, remote_path: str, content: str) -> None:
     backends (Modal) don't reliably deliver stdin_data to chained
     commands.  Base64 output is shell-safe ([A-Za-z0-9+/=]) so single
     quotes are fine.
+
+    Raises OSError unless the whole file arrived: an empty script would run
+    "successfully" with no output.
     """
-    encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
+    data = content.encode("utf-8")
+    encoded = base64.b64encode(data).decode("ascii")
     quoted_remote_path = shlex.quote(remote_path)
-    env.execute(
-        f"echo '{encoded}' | base64 -d > {quoted_remote_path}",
+    result = env.execute(
+        f"echo '{encoded}' | base64 -d > {quoted_remote_path} && wc -c < {quoted_remote_path}",
         cwd="/",
         timeout=30,
     )
+    returncode = result.get("returncode", -1)
+    output = (result.get("output") or "").strip()
+    # The size is the last line; a login shell may print warnings before it.
+    written = output.splitlines()[-1].strip() if output else ""
+    if returncode == 0 and written == str(len(data)):
+        return
+
+    if returncode == 0:
+        cause = f"{written or 'an unknown number'} of {len(data)} bytes were written."
+    else:
+        cause = output[-500:] or f"the backend exited with code {returncode}."
+    raise OSError(_sandbox_write_error(posixpath.basename(remote_path), cause))
+
+
+def _sandbox_write_error(what: str, cause: str) -> str:
+    """Explain that execute_code stopped before running the user's script."""
+    from tools.terminal_hints import no_space_hint
+
+    message = f"Could not write {what} in the sandbox, so your code did not run: {cause}"
+    hint = no_space_hint(cause)
+    return f"{message} {hint}" if hint else message
 
 
 def _env_temp_dir(env: Any) -> str:
@@ -1156,9 +1181,15 @@ def _execute_remote(
             })
 
         # Create sandbox directory on remote
-        env.execute(
+        mkdir_result = env.execute(
             f"mkdir -p {quoted_rpc_dir}", cwd="/", timeout=10,
         )
+        if mkdir_result.get("returncode", 0) != 0:
+            raise OSError(_sandbox_write_error(
+                sandbox_dir,
+                (mkdir_result.get("output") or "").strip()[-500:]
+                or f"mkdir exited with code {mkdir_result['returncode']}.",
+            ))
 
         rpc_token = secrets.token_urlsafe(32)
 
@@ -1196,8 +1227,11 @@ def _execute_remote(
         # Execute the script on the remote backend
         logger.info("Executing code on %s backend (task %s)...",
                      env_type, effective_task_id[:8])
+        # In a subshell: the shared environment records the directory a command
+        # ends in, and this one is deleted right after the run.
         script_result = env.execute(
-            f"cd {quoted_sandbox_dir} && {env_prefix} python3 script.py",
+            f"( cd {quoted_sandbox_dir} && {env_prefix} python3 script.py )",
+            cwd="/",
             timeout=timeout,
         )
 
@@ -1285,7 +1319,9 @@ def _execute_remote(
         )
     elif exit_code != 0:
         result["status"] = "error"
-        result["error"] = f"Script exited with code {exit_code}"
+        result["error"] = (
+            script_result.get("exec_lost") or f"Script exited with code {exit_code}"
+        )
 
     if rpc_errors:
         if result["status"] == "success":
@@ -2173,7 +2209,9 @@ def build_execute_code_schema(enabled_sandbox_tools: set = None,
         f"{cwd_note}\n\n"
         "Print your final result to stdout; stdlib (json, re, csv, datetime, ...) "
         "is available for processing.\n\n"
-        "Built-in helpers (no import): json_parse(text) — tolerant json.loads for "
+        "Helpers, imported the same way "
+        "(`from hermes_tools import json_parse, shell_quote, retry`): "
+        "json_parse(text) — tolerant json.loads for "
         "terminal() output; shell_quote(s) — shlex.quote for dynamic shell args; "
         "retry(fn, max_attempts=3, delay=2) — exponential backoff for transient failures."
     )
