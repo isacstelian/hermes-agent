@@ -81,6 +81,7 @@ class BaseModalExecutionEnvironment(BaseEnvironment):
         stdin_data: str | None = None,
         rewrite_compound_background: bool = True,
         bounded_capture: bool = False,
+        track_cwd: bool = True,
     ) -> dict:
         # Managed/remote modal transports execute commands via explicit transport
         # and do not rely on shell background rewriters. Keep parameter for
@@ -91,6 +92,8 @@ class BaseModalExecutionEnvironment(BaseEnvironment):
         # remote function's result in one payload, so streaming-time bounding
         # does not apply; the terminal tool's final truncation still caps it.
         _ = bounded_capture
+        # track_cwd: same parity. The gateway tracks the CWD, not ``self.cwd``.
+        _ = track_cwd
         self._before_execute()
         prepared = self._prepare_modal_exec(
             command,

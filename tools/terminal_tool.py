@@ -2618,6 +2618,28 @@ def _resolve_command_cwd(
     return recorded or default_cwd
 
 
+def _background_launch_error(session, cwd: str) -> str:
+    """Say why a sandbox background launch produced no process to follow."""
+    detail = (session.output_buffer or "").strip()[-500:]
+    # The wrapper exits 126 when it cannot enter the working directory.
+    if session.exit_code == 126 and ": cd: " in detail:
+        return (
+            f"The background command did not start: the working directory {cwd!r} "
+            f"cannot be used in the sandbox ({detail}). Run it again with workdir "
+            "set to a directory that exists."
+        )
+    from tools.terminal_hints import no_space_hint
+
+    message = (
+        "Could not confirm that the background command started "
+        f"(exit code {session.exit_code}): {detail or 'the sandbox returned no output'}"
+    )
+    return " ".join(filter(None, [
+        message.rstrip(".") + ".",
+        no_space_hint(detail) or "Check that it is not running before starting it again.",
+    ]))
+
+
 def terminal_tool(
     command: str,
     background: bool = False,
@@ -3100,6 +3122,21 @@ def terminal_tool(
                         task_id=effective_task_id,
                         session_key=session_key,
                     )
+
+                if getattr(proc_session, "completion_reason", None) == "failed_start":
+                    failed_launch = {
+                        "output": _redact_terminal_error_text(proc_session.output_buffer),
+                        "session_id": proc_session.id,
+                        "pid": None,
+                        "exit_code": proc_session.exit_code,
+                        "error": _redact_terminal_error_text(
+                            _background_launch_error(proc_session, effective_cwd)
+                        ),
+                        "status": "error",
+                    }
+                    if approval_note:
+                        failed_launch["approval"] = approval_note
+                    return json.dumps(failed_launch, ensure_ascii=False)
 
                 result_data = {
                     "output": "Background process started",
