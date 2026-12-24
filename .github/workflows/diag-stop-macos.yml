@@ -1,0 +1,82 @@
+name: diag-stop-macos
+# Diagnostic only, not for merge: why tests/gateway/test_stop_kills_chat_processes.py fails on macOS.
+on:
+  push:
+    branches: ['diag/stop-macos-2412']
+permissions:
+  contents: read
+jobs:
+  stop:
+    name: stop-macos ${{ matrix.label }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: base-5c001178
+            ref: 5c001178ba2ac5c57a8f91f8d5fa2b84fdcb526a
+          - label: pr76-83e53719
+            ref: 83e53719b61ad2f3688c744eca1ba480b26ebe29
+    steps:
+      - name: Checkout diag files
+        uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
+        with:
+          path: diag-src
+      - name: Checkout code under test
+        uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
+        with:
+          ref: ${{ matrix.ref }}
+          path: src
+      - name: Move code under test to the workspace root
+        shell: bash
+        run: |
+          shopt -s dotglob
+          mv src/* .
+          rmdir src
+          git rev-parse HEAD
+      - name: Set up locked Python and test dependencies
+        uses: ./.github/actions/setup-pm
+        with:
+          packages: 'ripgrep,pnpm'
+          extras: '["all", "telegram", "anthropic", "mistral", "fal", "modal", "daytona", "parallel-web", "keychain"]'
+          test-environment: 'true'
+          prune-python-cache: true
+      - name: Install diag plugin
+        shell: bash
+        run: |
+          SP="$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+          cp diag-src/.github/diag/diagplug.py "$SP/diagplug.py"
+          python -c 'import diagplug, psutil; print("psutil", psutil.__version__)'
+      - name: Stop test alone, 12 times
+        shell: bash
+        env:
+          OPENROUTER_API_KEY: ''
+          OPENAI_API_KEY: ''
+          NOUS_API_KEY: ''
+        run: |
+          export DIAG_DIR="$RUNNER_TEMP"
+          pass=0; fail=0
+          for i in $(seq 1 12); do
+            if python -m pytest tests/gateway/test_stop_kills_chat_processes.py -p diagplug -m "platforms and not integration" -q --tb=line -p no:cacheprovider > "$RUNNER_TEMP/alone-$i.txt" 2>&1; then pass=$((pass+1)); else fail=$((fail+1)); echo "--- run $i failed"; tail -15 "$RUNNER_TEMP/alone-$i.txt"; fi
+          done
+          echo "ALONE pass=$pass fail=$fail"
+      - name: Full macOS lane 2/2, once
+        shell: bash
+        env:
+          HERMES_TEST_SLICE: '2/2'
+          OPENROUTER_API_KEY: ''
+          OPENAI_API_KEY: ''
+          NOUS_API_KEY: ''
+        run: |
+          set -uo pipefail
+          LIST="$RUNNER_TEMP/selected-tests.txt"
+          python scripts/ci/list_os_marked_tests.py macos > "$LIST"
+          FILES="$(tr -d '\r' < "$LIST" | paste -sd ":" -)"
+          scripts/run_tests.sh --files "$FILES" -- -p diagplug -m "platforms and not integration" -v --tb=short || echo "LANE rc=$?"
+      - name: Diag log
+        if: always()
+        shell: bash
+        run: |
+          cat "$RUNNER_TEMP/diag-stop.log" 2>/dev/null | grep -v 'DIAG patched' | cut -c1-600 || true
+          ls /tmp/diag-stop.log 2>/dev/null && grep -v 'DIAG patched' /tmp/diag-stop.log | cut -c1-600 || true
