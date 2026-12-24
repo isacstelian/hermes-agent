@@ -146,6 +146,13 @@ _TELEGRAM_NOISY_STATUS_RE = re.compile(
     r"|max\s+retries\s+\(\d+\).*(?:trying\s+fallback|exhausted|invalid\s+responses)"
     r"|stream\s+(?:drop|drop\s+mid\s+tool-call).+retry\s+\d"
     r"|stale\s+connections\s+from\s+a\s+previous\s+provider\s+issue"
+    # A switch to the fallback model is an operator fact, not something the
+    # person in the chat can act on (CTO, 24.12.2026: while the primary is
+    # down every first turn would say "Switched to fallback model"). The
+    # switch stays in agent.log ("Fallback activated: ...").
+    r"|switched\s+to\s+fallback(?:\s+model)?\s*:"
+    r"|switching\s+to\s+fallback\s*:"
+    r"|(?:malformed\s+response|safety\s+refusal\))\s+[—-]+\s+(?:switching|trying)\s+(?:to\s+)?fallback\b"
     r")",
     re.IGNORECASE | re.DOTALL,
 )
