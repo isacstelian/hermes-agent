@@ -27,7 +27,8 @@ def pytest_collection_finish(session):
             try:
                 import psutil
                 p = psutil.Process(pid)
-                info = (p.status(), p.create_time(), p._proc.create_time(monotonic=True), p.ppid(), p.cmdline())
+                info = (p.status(), p.create_time(), p._proc.create_time(monotonic=True), psutil.boot_time(),
+                        p.ppid(), p.name())
             except Exception as exc:  # noqa: BLE001
                 info = repr(exc)
             _log(f"DIAG terminate file={session.config.args} pid={pid} expected={expected_start} "

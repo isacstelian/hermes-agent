@@ -51,7 +51,7 @@ jobs:
           printf 'Metadata-Version: 2.1\nName: diagplug\nVersion: 0.0.0\n' > "$SP/diagplug-0.0.0.dist-info/METADATA"
           printf '[pytest11]\ndiagplug = diagplug\n' > "$SP/diagplug-0.0.0.dist-info/entry_points.txt"
           python -c 'import diagplug, psutil, importlib.metadata as m; print("psutil", psutil.__version__, [e.name for e in m.entry_points(group="pytest11") if e.name == "diagplug"])'
-      - name: Stop test alone, 12 times
+      - name: Stop test alone, 4 times
         shell: bash
         env:
           OPENROUTER_API_KEY: ''
@@ -60,23 +60,29 @@ jobs:
         run: |
           export DIAG_DIR="$RUNNER_TEMP"
           pass=0; fail=0
-          for i in $(seq 1 12); do
+          for i in $(seq 1 4); do
             if scripts/run_tests.sh --files tests/gateway/test_stop_kills_chat_processes.py -- -m "platforms and not integration" -v --tb=short > "$RUNNER_TEMP/alone-$i.txt" 2>&1; then pass=$((pass+1)); else fail=$((fail+1)); echo "--- run $i failed"; grep -E "FAILED|AssertionError|Refusing|DIAG" "$RUNNER_TEMP/alone-$i.txt" | head -20; fi
           done
           echo "ALONE pass=$pass fail=$fail"
-      - name: Full macOS lane 2/2, once
+      - name: Stop test next to the red-run neighbours, 6 times
+        # The two red runs (jobs 158953821978, 159016171011) ran the stop test concurrently with these
+        # files (hermes_cli test_a*..test_e*); the green base run (159031520661) did not.
         shell: bash
         env:
-          HERMES_TEST_SLICE: '2/2'
+          HERMES_TEST_WORKERS: '3'
           OPENROUTER_API_KEY: ''
           OPENAI_API_KEY: ''
           NOUS_API_KEY: ''
         run: |
           set -uo pipefail
-          LIST="$RUNNER_TEMP/selected-tests.txt"
-          python scripts/ci/list_os_marked_tests.py macos > "$LIST"
-          FILES="$(tr -d '\r' < "$LIST" | paste -sd ":" -)"
-          scripts/run_tests.sh --files "$FILES" -- -m "platforms and not integration" -v --tb=short || echo "LANE rc=$?"
+          export DIAG_DIR="$RUNNER_TEMP"
+          FILES="tests/gateway/test_stop_kills_chat_processes.py:tests/gateway/test_shutdown_forensics.py:tests/hermes_cli/test_archive_safe_symlinks.py:tests/hermes_cli/test_auth_toctou_file_modes.py:tests/hermes_cli/test_backup.py:tests/hermes_cli/test_backup_preflight.py:tests/hermes_cli/test_backup_stability.py:tests/hermes_cli/test_boot_bootstrap.py:tests/hermes_cli/test_bounded_probe_run.py:tests/hermes_cli/test_browser_runtime.py:tests/hermes_cli/test_chat_q_exit_clear.py:tests/hermes_cli/test_cli_hangup_detach.py:tests/hermes_cli/test_clipboard_cmd.py:tests/hermes_cli/test_cmd_update.py:tests/hermes_cli/test_config_copy_permissions.py:tests/hermes_cli/test_config_write_permissions.py:tests/hermes_cli/test_credential_store_dirs.py:tests/hermes_cli/test_daemon_launch_env_strip.py:tests/hermes_cli/test_data_dir_suffix.py:tests/hermes_cli/test_desktop_build_lock.py:tests/hermes_cli/test_desktop_plugin_halves_host_fs.py:tests/hermes_cli/test_desktop_plugin_halves_tree.py:tests/hermes_cli/test_doctor.py:tests/hermes_cli/test_doctor_command_install.py:tests/hermes_cli/test_doctor_pm_store_probe.py:tests/hermes_cli/test_ensure_hermes_home_uid.py"
+          pass=0; fail=0
+          for i in $(seq 1 6); do
+            if scripts/run_tests.sh --files "$FILES" -- -m "platforms and not integration" -v --tb=short > "$RUNNER_TEMP/neigh-$i.txt" 2>&1; then pass=$((pass+1)); else fail=$((fail+1)); echo "--- run $i failed"; grep -E "FAILED|AssertionError|Refusing" "$RUNNER_TEMP/neigh-$i.txt" | head -20; fi
+            grep -F "test_stop_kills_chat_processes.py (" "$RUNNER_TEMP/neigh-$i.txt" | head -2
+          done
+          echo "NEIGHBOURS pass=$pass fail=$fail"
       - name: Diag log
         if: always()
         shell: bash
