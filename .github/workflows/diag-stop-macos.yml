@@ -47,7 +47,10 @@ jobs:
         run: |
           SP="$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
           cp diag-src/.github/diag/diagplug.py "$SP/diagplug.py"
-          python -c 'import diagplug, psutil; print("psutil", psutil.__version__)'
+          mkdir -p "$SP/diagplug-0.0.0.dist-info"
+          printf 'Metadata-Version: 2.1\nName: diagplug\nVersion: 0.0.0\n' > "$SP/diagplug-0.0.0.dist-info/METADATA"
+          printf '[pytest11]\ndiagplug = diagplug\n' > "$SP/diagplug-0.0.0.dist-info/entry_points.txt"
+          python -c 'import diagplug, psutil, importlib.metadata as m; print("psutil", psutil.__version__, [e.name for e in m.entry_points(group="pytest11") if e.name == "diagplug"])'
       - name: Stop test alone, 12 times
         shell: bash
         env:
@@ -58,7 +61,7 @@ jobs:
           export DIAG_DIR="$RUNNER_TEMP"
           pass=0; fail=0
           for i in $(seq 1 12); do
-            if python -m pytest tests/gateway/test_stop_kills_chat_processes.py -p diagplug -m "platforms and not integration" -q --tb=line -p no:cacheprovider > "$RUNNER_TEMP/alone-$i.txt" 2>&1; then pass=$((pass+1)); else fail=$((fail+1)); echo "--- run $i failed"; tail -15 "$RUNNER_TEMP/alone-$i.txt"; fi
+            if scripts/run_tests.sh --files tests/gateway/test_stop_kills_chat_processes.py -- -m "platforms and not integration" -v --tb=short > "$RUNNER_TEMP/alone-$i.txt" 2>&1; then pass=$((pass+1)); else fail=$((fail+1)); echo "--- run $i failed"; grep -E "FAILED|AssertionError|Refusing|DIAG" "$RUNNER_TEMP/alone-$i.txt" | head -20; fi
           done
           echo "ALONE pass=$pass fail=$fail"
       - name: Full macOS lane 2/2, once
@@ -73,7 +76,7 @@ jobs:
           LIST="$RUNNER_TEMP/selected-tests.txt"
           python scripts/ci/list_os_marked_tests.py macos > "$LIST"
           FILES="$(tr -d '\r' < "$LIST" | paste -sd ":" -)"
-          scripts/run_tests.sh --files "$FILES" -- -p diagplug -m "platforms and not integration" -v --tb=short || echo "LANE rc=$?"
+          scripts/run_tests.sh --files "$FILES" -- -m "platforms and not integration" -v --tb=short || echo "LANE rc=$?"
       - name: Diag log
         if: always()
         shell: bash
