@@ -353,3 +353,112 @@ class TestRegistration:
         codex_plugin.register(_Ctx())
         assert len(registered) == 1
         assert registered[0].name == "openai-codex"
+
+
+# ── Proxy route (CLIProxy) ──────────────────────────────────────────────────
+
+_PROXY_CFG = {
+    "openai-codex": {
+        "base_url": "http://127.0.0.1:8317/v1/",
+        "key_env": "TEST_IMAGE_PROXY_KEY",
+        "chat_model": "gpt-test-host",
+    }
+}
+
+
+class _FakeStream:
+    def __init__(self, lines):
+        self._lines = lines
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def raise_for_status(self):
+        return None
+
+    def iter_lines(self):
+        return iter(self._lines)
+
+
+class _FakeClient:
+    calls: list = []
+
+    def __init__(self, *, timeout=None, headers=None):
+        self.headers = dict(headers or {})
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def stream(self, method, url, json=None):
+        _FakeClient.calls.append({"method": method, "url": url, "headers": self.headers, "json": json})
+        event = {"type": "response.output_item.done", "item": {"type": "image_generation_call", "result": _b64_png()}}
+        return _FakeStream([f"data: {json_module.dumps(event)}", ""])
+
+
+json_module = json
+
+
+class TestProxyRoute:
+    @pytest.fixture
+    def proxied(self, monkeypatch):
+        monkeypatch.setattr(codex_plugin, "_load_image_gen_config", lambda: _PROXY_CFG)
+        monkeypatch.setenv("TEST_IMAGE_PROXY_KEY", "proxy-key-value")
+
+        def _no_oauth():
+            raise AssertionError("a proxied profile must not read the Codex OAuth token")
+
+        monkeypatch.setattr(codex_plugin, "_read_codex_access_token", _no_oauth)
+        import httpx
+
+        _FakeClient.calls = []
+        monkeypatch.setattr(httpx, "Client", _FakeClient)
+        import agent.auxiliary_client as aux
+
+        def _no_cloudflare(token):
+            raise AssertionError("no Codex Cloudflare headers on the proxy route")
+
+        monkeypatch.setattr(aux, "_codex_cloudflare_headers", _no_cloudflare)
+        return codex_plugin.OpenAICodexImageGenProvider()
+
+    def test_available_with_the_proxy_key_and_no_oauth(self, proxied):
+        assert proxied.is_available() is True
+
+    def test_generate_posts_to_the_proxy_with_its_key(self, proxied):
+        result = proxied.generate("o vază cu bujori", aspect_ratio="square")
+        assert result["success"] is True, result
+        assert Path(result["image"]).exists()
+        (call,) = _FakeClient.calls
+        assert call["url"] == "http://127.0.0.1:8317/v1/responses"
+        assert call["headers"]["Authorization"] == "Bearer proxy-key-value"
+        assert call["json"]["model"] == "gpt-test-host"
+        assert call["json"]["tools"][0]["model"] == "gpt-image-2"
+        assert call["json"]["tools"][0]["quality"] == "medium"
+
+    def test_missing_proxy_key_refuses_and_never_falls_back_to_oauth(self, proxied, monkeypatch):
+        monkeypatch.delenv("TEST_IMAGE_PROXY_KEY")
+        assert proxied.is_available() is False
+        result = proxied.generate("a cat")
+        assert result["success"] is False
+        assert result["error_type"] == "auth_required"
+        assert "TEST_IMAGE_PROXY_KEY" in result["error"]
+        assert "proxy-key-value" not in result["error"]
+        assert _FakeClient.calls == []
+
+    def test_chat_model_defaults_to_the_codex_host_model(self, proxied, monkeypatch):
+        cfg = {"openai-codex": {"base_url": "http://proxy/v1", "key_env": "TEST_IMAGE_PROXY_KEY"}}
+        monkeypatch.setattr(codex_plugin, "_load_image_gen_config", lambda: cfg)
+        assert proxied.generate("a cat")["success"] is True
+        assert _FakeClient.calls[0]["json"]["model"] == "gpt-5.5"
+        assert _FakeClient.calls[0]["url"] == "http://proxy/v1/responses"
+
+    def test_without_base_url_the_oauth_route_is_unchanged(self, monkeypatch):
+        monkeypatch.setattr(codex_plugin, "_load_image_gen_config", lambda: {})
+        assert codex_plugin._proxy_route() is None
+        monkeypatch.setattr(codex_plugin, "_read_codex_access_token", lambda: "codex-token")
+        assert codex_plugin.OpenAICodexImageGenProvider().is_available() is True

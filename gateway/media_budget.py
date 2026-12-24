@@ -70,15 +70,25 @@ class MediaBudget:
     def budget_allows(self, estimated_eur):
         return self.month_spend_eur() + max(0.0, float(estimated_eur)) <= self.monthly_eur
 
-    def reserve(self, *, estimated_eur, **values):
+    def reserve(self, *, estimated_eur, max_units=None, **values):
+        """Insert a pending row unless the month's euros, or ``max_units`` of this feature, would run out.
+
+        ``max_units`` caps the month's units of the row's feature (images already paid
+        for by a subscription cost 0 € but still count); both checks share one transaction.
+        """
         now = _now(); estimated = max(0.0, float(estimated_eur))
         row = {"ts_utc": _stamp(now), "day_utc": now.strftime("%Y-%m-%d"), "month_utc": now.strftime("%Y-%m"), "profile": _profile_name(), "platform": "", "chat_id": None, "user_id": None, "feature": "audio", "provider": None, "model": None, "units": 0, "credits": 0, "cost_eur": estimated, "status": "pending", "token": None, "updated_utc": None, **values}
         row["cost_eur"] = estimated
         columns = tuple(row)
+        stale = _stamp(now - timedelta(minutes=15))
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            spent = conn.execute("SELECT COALESCE(SUM(cost_eur),0) FROM media_usage WHERE month_utc=? AND status != 'refused_budget' AND NOT (status='pending' AND ts_utc < ?)", (row["month_utc"], _stamp(now - timedelta(minutes=15)))).fetchone()[0]
-            if float(spent or 0) + estimated > self.monthly_eur:
+            spent = conn.execute("SELECT COALESCE(SUM(cost_eur),0) FROM media_usage WHERE month_utc=? AND status != 'refused_budget' AND NOT (status='pending' AND ts_utc < ?)", (row["month_utc"], stale)).fetchone()[0]
+            over_units = False
+            if max_units is not None:
+                used = conn.execute("SELECT COALESCE(SUM(units),0) FROM media_usage WHERE month_utc=? AND feature=? AND status != 'refused_budget' AND NOT (status='pending' AND ts_utc < ?)", (row["month_utc"], row["feature"], stale)).fetchone()[0]
+                over_units = float(used or 0) + float(row["units"] or 0) > float(max_units)
+            if over_units or float(spent or 0) + estimated > self.monthly_eur:
                 row["status"], row["cost_eur"] = "refused_budget", 0
                 allowed = False
             else:
