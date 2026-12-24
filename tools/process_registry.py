@@ -1249,18 +1249,22 @@ class ProcessRegistry:
         quoted_log_path = shlex.quote(log_path)
         quoted_pid_path = shlex.quote(pid_path)
         quoted_exit_path = shlex.quote(exit_path)
+        # Write the PID file once before the launch: with no room for it, the
+        # command would run with nothing to follow it by.
         bg_command = (
-            f"mkdir -p {quoted_temp_dir} && "
+            f"mkdir -p {quoted_temp_dir} && echo 0 > {quoted_pid_path} && {{ "
             f"( nohup bash -lc {quoted_command} > {quoted_log_path} 2>&1; "
             f"rc=$?; printf '%s\\n' \"$rc\" > {quoted_exit_path} ) & "
-            f"echo $! > {quoted_pid_path} && cat {quoted_pid_path}"
+            f"echo $! > {quoted_pid_path} && cat {quoted_pid_path}; }}"
         )
 
         try:
             result = env.execute(
                 bg_command,
+                cwd=cwd or "",
                 timeout=timeout,
                 rewrite_compound_background=False,
+                track_cwd=False,
             )
             output = result.get("output", "").strip()
             # Try to extract the PID from the output
@@ -1303,7 +1307,10 @@ class ProcessRegistry:
             if not session.exited:
                 self._running[session.id] = session
 
-        if not session.exited:
+        if session.exited:
+            # Keep the failed launch readable through log/poll.
+            self._move_to_finished(session)
+        else:
             self._write_checkpoint()
 
         return session
@@ -1450,11 +1457,14 @@ class ProcessRegistry:
         quoted_pid_path = shlex.quote(pid_path)
         quoted_exit_path = shlex.quote(exit_path)
         prev_output_len = 0  # track delta for watch pattern scanning
+        # The shared cwd can be a directory that no longer exists; the failed
+        # ``cd`` would then read as this process's output and exit.
+        probe = {"cwd": "/", "track_cwd": False}
         while not session.exited:
             time.sleep(2)  # Poll every 2 seconds
             try:
                 # Read new output from the log file
-                result = env.execute(f"cat {quoted_log_path} 2>/dev/null", timeout=10)
+                result = env.execute(f"cat {quoted_log_path} 2>/dev/null", timeout=10, **probe)
                 new_output = result.get("output", "")
                 if new_output:
                     # Compute delta for watch pattern scanning
@@ -1472,6 +1482,7 @@ class ProcessRegistry:
                 check = env.execute(
                     f"kill -0 \"$(cat {quoted_pid_path} 2>/dev/null)\" 2>/dev/null; echo $?",
                     timeout=5,
+                    **probe,
                 )
                 check_output = check.get("output", "").strip()
                 if check_output and check_output.splitlines()[-1].strip() != "0":
@@ -1479,6 +1490,7 @@ class ProcessRegistry:
                     exit_result = env.execute(
                         f"cat {quoted_exit_path} 2>/dev/null",
                         timeout=5,
+                        **probe,
                     )
                     exit_str = exit_result.get("output", "").strip()
                     try:
@@ -2078,7 +2090,9 @@ class ProcessRegistry:
                 self._terminate_host_pid(session.process.pid, session.host_start_time)
             elif session.env_ref and session.pid:
                 # Non-local -- kill inside sandbox
-                session.env_ref.execute(f"kill {session.pid} 2>/dev/null", timeout=5)
+                session.env_ref.execute(
+                    f"kill {session.pid} 2>/dev/null", cwd="/", timeout=5, track_cwd=False,
+                )
             elif session.detached and session.pid_scope == "host" and session.pid:
                 # Identity check, not bare liveness: if the PID is gone OR was
                 # recycled onto an unrelated process, treat our process as

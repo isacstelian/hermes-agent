@@ -351,6 +351,8 @@ class ExecuteResult:
     """Result from executing a shell command."""
     stdout: str = ""
     exit_code: int = 0
+    # The backend lost the exec session, so exit_code is not the command's own.
+    exec_lost: bool = False
 
 
 _SEARCH_TIMEOUT_MARKER_RE = re.compile(r"\n?\[Command timed out after \d+s\]\s*$")
@@ -955,8 +957,18 @@ class ShellFileOperations(FileOperations):
             exit_code = 1
         return ExecuteResult(
             stdout=result.get("output", ""),
-            exit_code=exit_code
+            exit_code=exit_code,
+            exec_lost=bool(result.get("exec_lost")),
         )
+
+    def _exec_read(self, command: str) -> ExecuteResult:
+        """Run a command that only reads, once more if its session was lost.
+
+        Never use it for a command with side effects: a lost session does not
+        say whether the command ran.
+        """
+        result = self._exec(command)
+        return self._exec(command) if result.exec_lost is True else result
     
     def _has_command(self, cmd: str) -> bool:
         """Check if a command exists in the environment (cached)."""
@@ -980,7 +992,7 @@ class ShellFileOperations(FileOperations):
         produce clean base64 (exotic shells without ``base64``); callers fall
         back to the legacy text-sample heuristic in that case.
         """
-        result = self._exec(
+        result = self._exec_read(
             f"head -c {length} {self._escape_shell_arg(path)} 2>/dev/null | base64"
         )
         if result.exit_code != 0:
@@ -1344,7 +1356,7 @@ class ShellFileOperations(FileOperations):
     def _probe_read_size(self, path: str) -> tuple[ExecuteResult, Optional[ReadResult]]:
         """Only a completed absence check may report a missing file."""
         try:
-            result = self._exec(self._size_probe_cmd(path))
+            result = self._exec_read(self._size_probe_cmd(path))
         except Exception as exc:
             return ExecuteResult(exit_code=-1), ReadResult(
                 error=f"File could not be read right now: {path}: {exc}"
@@ -1444,7 +1456,7 @@ class ShellFileOperations(FileOperations):
             is_binary = ext_binary or self._is_likely_binary_bytes(sample_bytes)
         else:
             sample_cmd = f"head -c 1000 {self._escape_shell_arg(path)} 2>/dev/null"
-            sample_result = self._exec(sample_cmd)
+            sample_result = self._exec_read(sample_cmd)
             sample_output = _strip_terminal_fence_leaks(sample_result.stdout)
             is_binary = self._is_likely_binary(path, sample_output)
 
@@ -1486,7 +1498,7 @@ class ShellFileOperations(FileOperations):
             f"sed -n '{offset},{end_line}p' {self._escape_shell_arg(path)}"
             f" | cut -b1-{line_clamp_bytes}"
         )
-        read_result = self._exec(read_cmd)
+        read_result = self._exec_read(read_cmd)
         
         if read_result.exit_code != 0:
             return ReadResult(error=f"Failed to read file: {read_result.stdout}")
@@ -1499,7 +1511,7 @@ class ShellFileOperations(FileOperations):
         
         # Get total line count
         wc_cmd = f"wc -l < {self._escape_shell_arg(path)}"
-        wc_result = self._exec(wc_cmd)
+        wc_result = self._exec_read(wc_cmd)
         wc_output = _strip_terminal_fence_leaks(wc_result.stdout)
         try:
             total_lines = int(wc_output.strip())
@@ -1518,7 +1530,7 @@ class ShellFileOperations(FileOperations):
         # file's final line; probe the last byte and strip the artifact.
         if not truncated and read_output.endswith('\n'):
             tail_cmd = f"tail -c 1 {self._escape_shell_arg(path)} | wc -l"
-            tail_result = self._exec(tail_cmd)
+            tail_result = self._exec_read(tail_cmd)
             tail_output = _strip_terminal_fence_leaks(tail_result.stdout)
             if tail_result.exit_code == 0 and tail_output.strip() == "0":
                 read_output = read_output[:-1]
@@ -1683,7 +1695,7 @@ class ShellFileOperations(FileOperations):
             ext_binary = os.path.splitext(path)[1].lower() in BINARY_EXTENSIONS
             is_binary = ext_binary or self._is_likely_binary_bytes(sample_bytes)
         else:
-            sample_result = self._exec(f"head -c 1000 {self._escape_shell_arg(path)} 2>/dev/null")
+            sample_result = self._exec_read(f"head -c 1000 {self._escape_shell_arg(path)} 2>/dev/null")
             sample_output = _strip_terminal_fence_leaks(sample_result.stdout)
             is_binary = self._is_likely_binary(path, sample_output)
         if is_binary:
@@ -1691,7 +1703,7 @@ class ShellFileOperations(FileOperations):
                 is_binary=True, file_size=file_size,
                 error=describe_binary_file(sample_bytes, file_size),
             )
-        cat_result = self._exec(f"cat {self._escape_shell_arg(path)}")
+        cat_result = self._exec_read(f"cat {self._escape_shell_arg(path)}")
         if cat_result.exit_code != 0:
             return ReadResult(error=f"Failed to read file: {cat_result.stdout}")
         # Strip a leading UTF-8 BOM so patch's fuzzy matcher operates on
@@ -1726,7 +1738,7 @@ class ShellFileOperations(FileOperations):
                 error=f"File is too large ({file_size:,} bytes, limit is {max_bytes:,})",
             )
 
-        encoded = self._exec(f"base64 < {self._escape_shell_arg(path)}")
+        encoded = self._exec_read(f"base64 < {self._escape_shell_arg(path)}")
         if encoded.exit_code != 0:
             return ReadResult(error=f"Failed to read binary file: {encoded.stdout}")
         compact = "".join(_strip_terminal_fence_leaks(encoded.stdout).split())
@@ -2028,7 +2040,13 @@ class ShellFileOperations(FileOperations):
         write_result = self._atomic_write(path, content)
 
         if write_result.exit_code != 0:
-            return WriteResult(error=f"Failed to write file: {write_result.stdout}")
+            from tools.terminal_hints import no_space_hint
+
+            hint = no_space_hint(write_result.stdout)
+            return WriteResult(error=(
+                f"Failed to write file: {write_result.stdout}"
+                + (f" {hint}" if hint else "")
+            ))
 
         # Bytes written — computed from the exact bytes we just wrote (len
         # matches wc -c) instead of spawning a ``wc -c`` subprocess. The

@@ -16,11 +16,16 @@ class TestSandboxFailureHint:
         assert "read_file" in h and "terminal" in h
         assert "normal tool call" in h
 
-    def test_builtin_helper_import_redirects(self):
-        err = "ImportError: cannot import name 'json_parse' from 'hermes_tools'"
-        h = _sandbox_failure_hint(err)
-        assert "BUILT-IN" in h
-        assert "no import" in h.lower()
+    @pytest.mark.parametrize("name", ["json_parse", "web_search"])
+    def test_failed_import_of_an_existing_name_blames_the_module(self, name):
+        err = f"ImportError: cannot import name '{name}' from 'hermes_tools'"
+        h = _sandbox_failure_hint(err, enabled_tools={"web_search"})
+        assert "did not load completely" in h
+        assert "not available" not in h
+
+    def test_helper_used_without_import_shows_the_import(self):
+        h = _sandbox_failure_hint("NameError: name 'shell_quote' is not defined")
+        assert "from hermes_tools import shell_quote" in h
 
     def test_missing_third_party_module(self):
         err = "ModuleNotFoundError: No module named 'matplotlib'"

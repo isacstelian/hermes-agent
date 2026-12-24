@@ -682,6 +682,14 @@ class BaseEnvironment(ABC):
         """Release backend resources (container, instance, connection)."""
         ...
 
+    def _shell_setup_lines(self, *, session_start: bool = False) -> list[str]:
+        """Return backend shell lines to run before each command.
+
+        They run after the snapshot is sourced. *session_start* marks the one
+        bootstrap run per session.
+        """
+        return []
+
     # ------------------------------------------------------------------
     # Session snapshot (init_session)
     # ------------------------------------------------------------------
@@ -767,8 +775,12 @@ class BaseEnvironment(ABC):
         _snap_tmp_template = self._quote_shell_path(self._snapshot_path + ".tmp.XXXXXXXXXX")
         _snap_tmp = '"$__hermes_snap_tmp"'
         snapshot_excluded = self._snapshot_excluded_passthrough_names()
+        setup = "".join(
+            f"{line}\n" for line in self._shell_setup_lines(session_start=True)
+        )
         bootstrap = (
             f"umask 077\n"
+            f"{setup}"
             f"__hermes_snap_tmp=$(mktemp {_snap_tmp_template}) || exit 1\n"
             f"{_export_dump_excluding_session_vars(_snap_tmp, snapshot_excluded)}\n"
             # Dump function definitions, filtering out private (``_``-prefixed)
@@ -937,6 +949,8 @@ class BaseEnvironment(ABC):
             'export AI_AGENT="${AI_AGENT:-hermes-agent}" '
             'HERMES_AGENT="${HERMES_AGENT:-true}"'
         )
+
+        parts.extend(self._shell_setup_lines())
 
         # Preserve bare ``~`` expansion, but rewrite ``~/...`` through
         # ``$HOME`` so suffixes with spaces remain a single shell word.
@@ -1369,22 +1383,26 @@ class BaseEnvironment(ABC):
         every session, so callers must not attribute an unobserved cwd to the
         session that ran this command (see terminal_tool's session-cwd record).
         """
+        cwd_path = self._take_cwd_marker(result)
+        if cwd_path:
+            self.cwd = cwd_path
+            result["cwd_observed"] = True
+
+    def _take_cwd_marker(self, result: dict) -> str:
+        """Strip the CWD marker from the output and return the path it held."""
         output = result.get("output", "")
         marker = self._cwd_marker
         last = output.rfind(marker)
         if last == -1:
-            return
+            return ""
 
         # Find the opening marker before this closing one
         search_start = max(0, last - 4096)  # CWD path won't be >4KB
         first = output.rfind(marker, search_start, last)
         if first == -1 or first == last:
-            return
+            return ""
 
         cwd_path = output[first + len(marker) : last].strip()
-        if cwd_path:
-            self.cwd = cwd_path
-            result["cwd_observed"] = True
 
         # Strip the marker line AND the \n we injected before it.
         # The wrapper emits: printf '\n__MARKER__%s__MARKER__\n'
@@ -1397,6 +1415,7 @@ class BaseEnvironment(ABC):
         line_end = line_end + 1 if line_end != -1 else len(output)
 
         result["output"] = output[:line_start] + output[line_end:]
+        return cwd_path
 
     # ------------------------------------------------------------------
     # Hooks
@@ -1608,6 +1627,7 @@ class BaseEnvironment(ABC):
         stdin_data: str | None = None,
         rewrite_compound_background: bool = True,
         bounded_capture: bool = False,
+        track_cwd: bool = True,
     ) -> dict:
         """Execute a command, return {"output": str, "returncode": int}.
 
@@ -1619,6 +1639,10 @@ class BaseEnvironment(ABC):
         full-fidelity consumers — file operations ``cat`` reads that feed
         the patch engine, code-execution RPC reads, log reads — MUST leave
         it False: truncating those corrupts data, not just display.
+
+        ``track_cwd=False`` leaves ``self.cwd`` alone. Use it for commands the
+        user's shell did not run, such as background launches and log polls:
+        every session shares this environment.
         """
         self._before_execute()
 
@@ -1657,7 +1681,10 @@ class BaseEnvironment(ABC):
         result = self._wait_for_process(
             proc, timeout=effective_timeout, bounded_capture=bounded_capture
         )
-        self._update_cwd(result)
+        if track_cwd:
+            self._update_cwd(result)
+        else:
+            self._take_cwd_marker(result)
 
         return result
 

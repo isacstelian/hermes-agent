@@ -53,6 +53,27 @@ _DOCKER_SEARCH_PATHS = [
     "/Applications/Docker.app/Contents/Resources/bin/docker",
 ]
 
+# Default TMPDIR when /root is persistent. /tmp is a 512 MiB RAM disk, which
+# pip, npm and browser downloads fill; this directory is on the sandbox's disk.
+_SANDBOX_TMPDIR = "/root/.hermes-tmp"
+# Entries unchanged for this long are removed when a session starts: unlike
+# /tmp, the directory outlives the container.
+_SANDBOX_TMPDIR_MAX_AGE_DAYS = 10
+
+# How long a command waits for a teardown in progress before it gives up on
+# attaching to a container again.
+_REATTACH_TIMEOUT_SECONDS = 15.0
+
+# runsc prints this, and ``docker exec`` exits 128, when it loses its connection
+# to the sandbox while waiting for the command.
+_LOST_EXEC_RE = re.compile(r'urpc method "containerManager\.\w+" failed: EOF\s*\Z')
+_LOST_EXEC_MESSAGE = (
+    "Lost contact with the sandbox while this command was running (gVisor closed "
+    "the exec session). Exit code 128 comes from the sandbox, not from the command. "
+    "The command may have finished, stopped halfway or not run: check its effects "
+    "before running it again."
+)
+
 _docker_executable: Optional[str] = None  # resolved once, cached
 _ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _EGRESS_LABEL_KEY = "hermes-egress"
@@ -1834,6 +1855,29 @@ class DockerEnvironment(BaseEnvironment):
         self.init_session()
         self._stage_remote_auto_inputs()
 
+    def _shell_setup_lines(self, *, session_start: bool = False) -> list[str]:
+        """Point TMPDIR at the persistent home, unless the user chose another.
+
+        Set per command, not with ``docker run -e``, so containers that already
+        exist get it too and a home that is not writable keeps using /tmp.
+        """
+        if not getattr(self, "_persistent", False):
+            return []
+        tmpdir = shlex.quote(_SANDBOX_TMPDIR)
+        lines = [
+            f'if [ "${{TMPDIR:-{tmpdir}}}" = {tmpdir} ]; then '
+            f"[ -d {tmpdir} ] || mkdir -p -m 700 {tmpdir} 2>/dev/null; "
+            f"if [ -d {tmpdir} ] && [ -w {tmpdir} ]; then export TMPDIR={tmpdir}; "
+            "else unset TMPDIR; fi; fi"
+        ]
+        if session_start:
+            # ctime, not mtime: unpacked archives keep their original mtimes.
+            lines.append(
+                f"( find {tmpdir} -mindepth 1 -ctime +{_SANDBOX_TMPDIR_MAX_AGE_DAYS} "
+                "-delete </dev/null >/dev/null 2>&1 & )"
+            )
+        return lines
+
     def _build_init_env_args(self) -> list[str]:
         """Build -e KEY=VALUE args for injecting host env vars into init_session.
 
@@ -1999,7 +2043,11 @@ class DockerEnvironment(BaseEnvironment):
                   timeout: int = 120,
                   stdin_data: str | None = None) -> subprocess.Popen:
         """Spawn a bash process inside the Docker container."""
-        assert self._container_id, "Container not started"
+        if not self._container_id:
+            raise EnvironmentConnectionError(
+                "The Docker sandbox for this session is stopped, so nothing ran. "
+                "Run the same call again to start a new one."
+            )
         cmd = [self._docker_exe, "exec"]
         if stdin_data is not None:
             cmd.append("-i")
@@ -2715,6 +2763,24 @@ class DockerEnvironment(BaseEnvironment):
         """Return True if the output indicates the container no longer exists."""
         return any(p in output for p in self._NO_CONTAINER_PATTERNS)
 
+    def _reattach_after_teardown(self) -> None:
+        """Attach to a container again after ``cleanup()`` dropped the handle.
+
+        A file or terminal call can still hold this environment while it is torn
+        down. Only the persistent, shared container comes back; a sandbox closed
+        with its session stays closed and ``_run_bash`` reports it.
+        """
+        if not self._persist_across_processes or getattr(self, "_session_scoped", False):
+            return
+        # The old container must be gone, or the label lookup would find it.
+        if not self.wait_for_cleanup(timeout=_REATTACH_TIMEOUT_SECONDS):
+            logger.warning("Docker: teardown still running; not reattaching yet")
+            return
+        with self._artifact_transfer_lock:
+            # A parallel call may have attached while this one waited.
+            if not self._container_id:
+                self._recreate_container()
+
     def _recreate_container(self, expected_generation: int | None = None) -> bool:
         lock = getattr(self, "_artifact_transfer_lock", None)
         if lock is None:
@@ -2838,8 +2904,21 @@ class DockerEnvironment(BaseEnvironment):
                 "returncode": 125,
                 "output": "Docker container generation changed during artifact transfer",
             }
+        if expected_generation is None and not self._container_id:
+            self._reattach_after_teardown()
         generation = getattr(self, "_container_generation", 0)
         result = super().execute(command, cwd, **kwargs)
+        if (
+            result.get("returncode") == 128
+            and not result.get("cwd_observed")
+            and _LOST_EXEC_RE.search(result.get("output", ""))
+        ):
+            logger.warning(
+                "Docker: lost exec session in container %s",
+                (self._container_id or "")[:12],
+            )
+            result["exec_lost"] = _LOST_EXEC_MESSAGE
+            result["output"] = f"{result['output'].rstrip()}\n{_LOST_EXEC_MESSAGE}"
         if expected_generation is not None:
             return result
         if (
