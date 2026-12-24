@@ -16,6 +16,12 @@ Selection precedence for the tier (first hit wins):
 
 Output is saved as PNG under ``$HERMES_HOME/cache/images/``. Source images for
 image-to-image/editing are sent as Responses ``input_image`` content parts.
+
+Proxy route: with ``image_gen.openai-codex.base_url`` and ``key_env`` set, the
+request goes to ``<base_url>/responses`` with ``Authorization: Bearer
+$<key_env>`` (a Responses-compatible proxy such as CLIProxy, which holds the
+Codex accounts) and never to chatgpt.com with a per-profile OAuth token.
+``image_gen.openai-codex.chat_model`` names the host chat model on that proxy.
 """
 
 from __future__ import annotations
@@ -179,6 +185,39 @@ def _resolve_model() -> Tuple[str, Dict[str, Any]]:
     return DEFAULT_MODEL, _MODELS[DEFAULT_MODEL]
 
 
+def _proxy_route() -> Optional[Dict[str, Any]]:
+    """The configured Responses proxy, or None when the plugin uses Codex OAuth.
+
+    Configured means ``image_gen.openai-codex.base_url`` is set. The token comes
+    from the environment variable named by ``key_env``; ``token`` is None when that
+    variable is missing or empty, and the caller refuses instead of falling back
+    to OAuth (a profile pointed at the proxy must never reach chatgpt.com).
+    """
+    cfg = _load_image_gen_config()
+    sub = cfg.get("openai-codex") if isinstance(cfg.get("openai-codex"), dict) else {}
+    base_url = sub.get("base_url") if isinstance(sub, dict) else None
+    if not isinstance(base_url, str) or not base_url.strip():
+        return None
+    key_env = sub.get("key_env")
+    key_env = key_env.strip() if isinstance(key_env, str) else ""
+    token = (os.environ.get(key_env) or "").strip() if key_env else ""
+    chat_model = sub.get("chat_model")
+    return {
+        "base_url": base_url.strip().rstrip("/"),
+        "key_env": key_env,
+        "token": token or None,
+        "chat_model": chat_model.strip() if isinstance(chat_model, str) and chat_model.strip() else _CODEX_CHAT_MODEL,
+    }
+
+
+def _proxy_auth_error(route: Dict[str, Any]) -> str:
+    name = route.get("key_env") or "image_gen.openai-codex.key_env"
+    return (
+        f"The image proxy at {route['base_url']} needs a key: set {name} in the "
+        f"profile's environment."
+    )
+
+
 def _read_codex_access_token() -> Optional[str]:
     """Return a usable Codex OAuth token, or None.
 
@@ -297,13 +336,14 @@ def _build_responses_payload(
     size: str,
     quality: str,
     input_images: Optional[List[Dict[str, str]]] = None,
+    chat_model: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build the Codex Responses request body for an image_generation call."""
     content: List[Dict[str, Any]] = [{"type": "input_text", "text": prompt}]
     if input_images:
         content.extend(input_images)
     return {
-        "model": _CODEX_CHAT_MODEL,
+        "model": chat_model or _CODEX_CHAT_MODEL,
         "store": False,
         "instructions": _CODEX_INSTRUCTIONS,
         "input": [{
@@ -410,12 +450,25 @@ def _collect_image_b64(
     size: str,
     quality: str,
     input_images: Optional[List[Dict[str, str]]] = None,
+    route: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
-    """Stream a Codex Responses image_generation call and return the b64 image."""
-    import httpx
-    from agent.auxiliary_client import _codex_cloudflare_headers
+    """Stream a Codex Responses image_generation call and return the b64 image.
 
-    headers = _codex_cloudflare_headers(token)
+    ``route`` (from :func:`_proxy_route`) sends it to a Responses proxy instead of
+    chatgpt.com: the proxy's own key, no Codex Cloudflare headers.
+    """
+    import httpx
+
+    if route is not None:
+        headers: Dict[str, str] = {}
+        base_url = route["base_url"]
+        label = "Image proxy"
+    else:
+        from agent.auxiliary_client import _codex_cloudflare_headers
+
+        headers = _codex_cloudflare_headers(token)
+        base_url = _CODEX_BASE_URL
+        label = "Codex Responses API"
     headers.update({
         "Accept": "text/event-stream",
         "Authorization": f"Bearer {token}",
@@ -426,18 +479,19 @@ def _collect_image_b64(
         size=size,
         quality=quality,
         input_images=input_images,
+        chat_model=route["chat_model"] if route is not None else None,
     )
     timeout = httpx.Timeout(300.0, connect=30.0, read=300.0, write=30.0, pool=30.0)
 
     image_b64: Optional[str] = None
     with httpx.Client(timeout=timeout, headers=headers) as http:
-        with http.stream("POST", f"{_CODEX_BASE_URL}/responses", json=payload) as response:
+        with http.stream("POST", f"{base_url}/responses", json=payload) as response:
             try:
                 response.raise_for_status()
             except httpx.HTTPStatusError as exc:
                 exc.response.read()
                 raise RuntimeError(
-                    f"Codex Responses API returned HTTP {exc.response.status_code}: "
+                    f"{label} returned HTTP {exc.response.status_code}: "
                     f"{_summarize_error_body(exc.response.text)}"
                 ) from exc
             for event in _iter_sse_json(response):
@@ -465,7 +519,11 @@ class OpenAICodexImageGenProvider(ImageGenProvider):
         return "OpenAI (Codex auth)"
 
     def is_available(self) -> bool:
-        if not _read_codex_access_token():
+        route = _proxy_route()
+        if route is not None:
+            if not route["token"]:
+                return False
+        elif not _read_codex_access_token():
             return False
         try:
             import httpx  # noqa: F401
@@ -527,7 +585,15 @@ class OpenAICodexImageGenProvider(ImageGenProvider):
                 aspect_ratio=aspect,
             )
 
-        if not _read_codex_access_token():
+        route = _proxy_route()
+        if route is not None and not route["token"]:
+            return error_response(
+                error=_proxy_auth_error(route),
+                error_type="auth_required",
+                provider="openai-codex",
+                aspect_ratio=aspect,
+            )
+        if route is None and not _read_codex_access_token():
             return error_response(
                 error=(
                     "No Codex/ChatGPT OAuth credentials available. Run "
@@ -551,7 +617,7 @@ class OpenAICodexImageGenProvider(ImageGenProvider):
         tier_id, meta = _resolve_model()
         size = _SIZES.get(aspect, _SIZES["square"])
 
-        token = _read_codex_access_token()
+        token = route["token"] if route is not None else _read_codex_access_token()
         if not token:
             return error_response(
                 error=(
@@ -577,18 +643,21 @@ class OpenAICodexImageGenProvider(ImageGenProvider):
                 aspect_ratio=aspect,
             )
 
+        collect_kwargs: Dict[str, Any] = {
+            "prompt": prompt,
+            "size": size,
+            "quality": meta["quality"],
+            "input_images": input_images or None,
+        }
+        if route is not None:
+            collect_kwargs["route"] = route
         try:
-            b64 = _collect_image_b64(
-                token,
-                prompt=prompt,
-                size=size,
-                quality=meta["quality"],
-                input_images=input_images or None,
-            )
+            b64 = _collect_image_b64(token, **collect_kwargs)
         except Exception as exc:
             logger.debug("Codex image generation failed", exc_info=True)
+            via = "the image proxy" if route is not None else "Codex auth"
             return error_response(
-                error=f"OpenAI image generation via Codex auth failed: {exc}",
+                error=f"OpenAI image generation via {via} failed: {exc}",
                 error_type="api_error",
                 provider="openai-codex",
                 model=tier_id,

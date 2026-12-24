@@ -1205,6 +1205,15 @@ def _postprocess_image_generate_result(raw: str, task_id: str | None = None) -> 
 IMAGE_BUDGET_REFUSAL = (
     "S-a atins plafonul lunar pentru poze. Poți încerca din nou de luna viitoare."
 )
+GENERATED_FACES_ONLY_REFUSAL = (
+    "Fac doar poze noi, din descriere: nu pornesc de la o poză trimisă și nu desenez "
+    "persoane reale. Descrie-mi ce vrei să apară, cu chipuri inventate."
+)
+GENERATED_FACES_ONLY_NOTE = (
+    "- generated faces only: never depict a real, identifiable person (no public "
+    "figures, colleagues or clients, not even on request); invent every face. "
+    "Text-to-image only: image_url and reference_image_urls are refused."
+)
 DEFAULT_EUR_PER_IMAGE = {
     "default": 0.05,
     "openai/gpt-image-2.6/flare/text-to-image": 0.045,
@@ -1263,15 +1272,41 @@ def _image_budget_settings() -> Optional[Dict[str, Any]]:
                 prices[str(key)] = max(0.0, float(value))
             except (TypeError, ValueError):
                 logger.warning("Ignoring invalid media_budget.image.eur_per_image[%s]", key)
+    monthly_images = image_cfg.get("monthly_images")
+    try:
+        monthly_images = None if monthly_images is None else max(0, int(monthly_images))
+    except (TypeError, ValueError):
+        logger.warning("Ignoring invalid media_budget.image.monthly_images=%r", monthly_images)
+        monthly_images = None
     return {
         "ledger_path": budget_cfg.get("ledger_path") or None,
         "monthly_eur": budget_cfg.get("monthly_eur", 150),
         "prices": prices,
+        "monthly_images": monthly_images,
     }
 
 
 def _eur_per_image(prices: Dict[str, float], model_id: str) -> float:
     return float(prices.get(model_id, prices.get("default", DEFAULT_EUR_PER_IMAGE["default"])))
+
+
+def _plugin_eur_per_image(prices: Dict[str, float], provider: str, model_id: str) -> float:
+    """Price of one image from a plugin provider: ``<provider>/<model>``, then ``<provider>``, then default."""
+    for key in (f"{provider}/{model_id}", provider):
+        if key in prices:
+            return float(prices[key])
+    return _eur_per_image(prices, model_id)
+
+
+def _generated_faces_only() -> bool:
+    """``image_gen.generated_faces_only``: text-to-image only, no source photos, no real people."""
+    try:
+        from hermes_cli.config import load_config
+        section = (load_config() or {}).get("image_gen") or {}
+    except Exception as exc:
+        logger.debug("Could not read image_gen.generated_faces_only: %s", exc)
+        return False
+    return bool(isinstance(section, dict) and section.get("generated_faces_only"))
 
 
 def _session_usage_fields() -> Dict[str, Any]:
@@ -1467,6 +1502,7 @@ def image_generate_tool(
             budget = MediaBudget(budget_settings["ledger_path"], budget_settings["monthly_eur"])
             allowed, budget_row_id = budget.reserve(
                 estimated_eur=requested * eur_per_image,
+                max_units=budget_settings["monthly_images"],
                 feature="image", provider="fal", model=endpoint, units=requested,
                 **_session_usage_fields(),
             )
@@ -1891,6 +1927,57 @@ def _dispatch_to_plugin_provider(
             "error_type": "provider_not_registered",
         })
 
+    budget_settings = _image_budget_settings()
+    if budget_settings is None:
+        return _generate_with_plugin_provider(
+            provider, prompt, aspect_ratio, configured_model,
+            image_url, reference_image_urls, upscale,
+        )
+
+    from gateway.media_budget import MediaBudget
+
+    ledger_model = configured_model or (provider.default_model() or "")
+    eur_per_image = _plugin_eur_per_image(budget_settings["prices"], configured, ledger_model)
+    budget = MediaBudget(budget_settings["ledger_path"], budget_settings["monthly_eur"])
+    allowed, row_id = budget.reserve(
+        estimated_eur=eur_per_image,
+        max_units=budget_settings["monthly_images"],
+        feature="image", provider=configured, model=ledger_model, units=1,
+        **_session_usage_fields(),
+    )
+    if not allowed:
+        logger.warning("Image generation refused by the monthly media budget (%s)", configured)
+        return json.dumps({
+            "success": False,
+            "image": None,
+            "error": IMAGE_BUDGET_REFUSAL,
+            "error_type": "budget_refused",
+        }, ensure_ascii=False)
+    raw = _generate_with_plugin_provider(
+        provider, prompt, aspect_ratio, configured_model,
+        image_url, reference_image_urls, upscale,
+    )
+    try:
+        succeeded = bool(json.loads(raw).get("success"))
+    except Exception:  # noqa: BLE001
+        succeeded = False
+    if succeeded:
+        _settle_image_usage(budget, row_id, status="ok", units=1, cost_eur=eur_per_image)
+    else:
+        _settle_image_usage(budget, row_id, status="failed", units=0, cost_eur=0)
+    return raw
+
+
+def _generate_with_plugin_provider(
+    provider: Any,
+    prompt: str,
+    aspect_ratio: str,
+    configured_model: Optional[str],
+    image_url: Optional[str],
+    reference_image_urls: Optional[list],
+    upscale: Optional[bool],
+) -> str:
+    """Call a plugin provider's ``generate()`` and return its result as JSON."""
     kwargs: Dict[str, Any] = {"prompt": prompt, "aspect_ratio": aspect_ratio}
     try:
         if configured_model:
@@ -2127,6 +2214,16 @@ def _handle_image_generate(args, **kw):
         upscale = None
     task_id = kw.get("task_id")
 
+    if _generated_faces_only() and (
+        (isinstance(image_url, str) and image_url.strip()) or reference_image_urls
+    ):
+        return json.dumps({
+            "success": False,
+            "image": None,
+            "error": GENERATED_FACES_ONLY_REFUSAL,
+            "error_type": "source_images_disabled",
+        }, ensure_ascii=False)
+
     # Terminal-backend confinement chokepoint: convert path-like sources to
     # data: URLs via the shared resolver BEFORE any provider dispatch, so
     # every backend (plugin, managed Krea, in-tree FAL) gets the same
@@ -2197,6 +2294,16 @@ def _active_image_capabilities() -> Dict[str, Any]:
     Returns a dict like ``{"modalities": [...], "max_reference_images": N,
     "model": "...", "provider": "..."}``. Never raises.
     """
+    info = _raw_image_capabilities()
+    if _generated_faces_only():
+        info["modalities"] = ["text"]
+        info["max_reference_images"] = 0
+        info["generated_faces_only"] = True
+    return info
+
+
+def _raw_image_capabilities() -> Dict[str, Any]:
+    """The active backend/model's own capabilities, before profile restrictions."""
     info: Dict[str, Any] = {"modalities": ["text"], "max_reference_images": 0}
 
     configured_provider = _read_configured_image_provider()
@@ -2283,6 +2390,9 @@ def _build_dynamic_image_schema() -> Dict[str, Any]:
             "reference_image_urls (they will be rejected). Provide a "
             "text-only prompt."
         )
+
+    if info.get("generated_faces_only"):
+        parts.append(GENERATED_FACES_ONLY_NOTE)
 
     return {"description": "\n".join(parts)}
 
