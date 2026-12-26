@@ -350,6 +350,27 @@ FAL_MODELS: dict[str, dict[str, Any]] = {
         },
         max_reference_images=4,
     ),
+    # Nano Banana 3 (token billing: ~$0.041 at 1K in fal's own example; the response carries usage.cost).
+    # Edit schema declares no image_urls cap; 14 follows Nano Banana 2.
+    "google/nano-banana-3": _model(
+        "Nano Banana 3 (Gemini)", "~10s", "Photorealism, multilingual text, faithful edits",
+        "Token-based; ~$0.04/image at 1K",
+        style="aspect_ratio",
+        defaults={
+            "num_images": 1, "output_format": "png", "safety_tolerance": "4", "resolution": "1K",
+            "limit_generations": True,
+        },
+        supports={
+            "prompt", "aspect_ratio", "num_images", "output_format", "safety_tolerance", "seed", "sync_mode",
+            "system_prompt", "resolution", "limit_generations", "thinking_level", "background",
+        },
+        edit_endpoint="google/nano-banana-3/edit",
+        edit_supports={
+            "prompt", "image_urls", "aspect_ratio", "num_images", "output_format", "safety_tolerance", "seed",
+            "sync_mode", "system_prompt", "resolution", "limit_generations", "thinking_level", "mask_url",
+        },
+        max_reference_images=14,
+    ),
     "fal-ai/recraft/v4.1/text-to-image": _model(
         "Recraft V4.1", "~8s", "Design-first raster, brand systems, editorial", "$0.035/image",
         defaults={"enable_safety_checker": False},
