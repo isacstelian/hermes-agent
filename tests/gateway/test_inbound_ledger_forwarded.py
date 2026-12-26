@@ -12,6 +12,7 @@ import contextvars
 import importlib
 import inspect
 import sys
+import time
 import types
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -129,9 +130,11 @@ class TestLedger:
         assert entry.forwarded and entry.command and entry.busy
 
     def test_old_entries_expire(self):
-        inbound_ledger.record(_event("100"), busy=False, now=1000.0)
+        inbound_ledger.record(_event("100"), busy=False, now=1000.0, monotonic_now=10.0)
         inbound_ledger.record(
-            _event("200"), busy=False, now=1000.0 + inbound_ledger.MAX_AGE_SECONDS + 1
+            _event("200"), busy=False,
+            now=1000.0 + inbound_ledger.MAX_AGE_SECONDS + 1,
+            monotonic_now=10.0 + inbound_ledger.MAX_AGE_SECONDS + 1,
         )
         assert _entry("100") is None
 
@@ -143,10 +146,56 @@ class TestLedger:
             def source(self):
                 raise RuntimeError("boom")
 
+        hour = inbound_ledger.DEGRADED_SECONDS
         assert inbound_ledger.degraded() is False
-        inbound_ledger.record(Broken(), busy=False, now=5000.0)
-        assert inbound_ledger.degraded(now=5000.0 + inbound_ledger.DEGRADED_SECONDS) is True
-        assert inbound_ledger.degraded(now=5001.0 + inbound_ledger.DEGRADED_SECONDS) is False
+        inbound_ledger.record(Broken(), busy=False, now=5000.0, monotonic_now=70.0)
+        assert inbound_ledger.degraded(now=5000.0 + hour, monotonic_now=70.0 + hour) is True
+        assert inbound_ledger.degraded(now=5001.0 + hour, monotonic_now=71.0 + hour) is False
+        # A wall clock that jumps a day ahead does not end it early.
+        assert inbound_ledger.degraded(now=5000.0 + 86400, monotonic_now=80.0) is True
+
+    def test_entries_carry_a_monotonic_stamp(self):
+        inbound_ledger.record(_event("100"), busy=False, now=1000.0, monotonic_now=42.0)
+        entry = _entry()
+        assert (entry.seen_at, entry.seen_monotonic) == (1000.0, 42.0)
+        before = time.monotonic()
+        inbound_ledger.record(_event("101"), busy=False)
+        after = time.monotonic()
+        assert before <= _entry("101").seen_monotonic <= after
+
+    def test_a_wall_clock_jump_of_a_day_does_not_evict_a_recent_forward(self):
+        inbound_ledger.record(_event("100", forwarded=True), busy=False,
+                              now=1000.0, monotonic_now=10.0)
+        inbound_ledger.record(_event("101"), busy=False,
+                              now=1000.0 + 90_000, monotonic_now=30.0)
+        assert _entry("100") is not None
+        assert inbound_ledger.previous(_entry("101")).forwarded is True
+
+    def test_a_failed_record_stamps_both_clocks(self):
+        class Broken:
+            internal = False
+
+            @property
+            def source(self):
+                raise RuntimeError("boom")
+
+        wall, mono = time.time(), time.monotonic()
+        inbound_ledger.record(Broken(), busy=False)
+        assert wall <= inbound_ledger._degraded_at <= time.time()
+        assert mono <= inbound_ledger._degraded_monotonic <= time.monotonic()
+
+    def test_degraded_holds_while_either_clock_says_so(self):
+        class Broken:
+            internal = False
+
+            @property
+            def source(self):
+                raise RuntimeError("boom")
+
+        hour = inbound_ledger.DEGRADED_SECONDS
+        inbound_ledger.record(Broken(), busy=False, now=5000.0, monotonic_now=70.0)
+        # Monotonic says the hour passed, the wall clock says 10 s: still degraded.
+        assert inbound_ledger.degraded(now=5010.0, monotonic_now=71.0 + hour) is True
 
 
 class TestTelegramForwardDetection:
