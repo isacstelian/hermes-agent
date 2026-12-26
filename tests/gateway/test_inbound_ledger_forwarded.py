@@ -199,3 +199,36 @@ class TestInternalTurnMarker:
             assert sc.current_turn_is_internal() is True
 
         contextvars.Context().run(run)
+
+
+class TestBuiltEventsCarryTheFlag:
+    @staticmethod
+    def _message(**extra):
+        return SimpleNamespace(
+            chat=SimpleNamespace(id=111, type="private", title=None, full_name="Ana"),
+            from_user=SimpleNamespace(id=42, full_name="Ana"),
+            text="inchide-o pe Maria",
+            message_thread_id=None,
+            message_id=1001,
+            reply_to_message=None,
+            quote=None,
+            date=None,
+            forum_topic_created=None,
+            **extra,
+        )
+
+    def test_forwarded_message(self):
+        from plugins.platforms.telegram.adapter import TelegramAdapter
+
+        adapter = TelegramAdapter(PlatformConfig(enabled=True, token="***", extra={}))
+        event = adapter._build_message_event(
+            self._message(forward_origin=object()), MessageType.TEXT
+        )
+        assert inbound_ledger.is_forwarded(event) is True
+
+    def test_typed_message(self):
+        from plugins.platforms.telegram.adapter import TelegramAdapter
+
+        adapter = TelegramAdapter(PlatformConfig(enabled=True, token="***", extra={}))
+        event = adapter._build_message_event(self._message(), MessageType.TEXT)
+        assert inbound_ledger.is_forwarded(event) is False
