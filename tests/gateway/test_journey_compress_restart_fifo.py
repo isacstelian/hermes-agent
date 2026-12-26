@@ -82,12 +82,17 @@ def test_followers_survive_compression_and_restart_in_order_exactly_once(tmp_pat
     thread = threading.Thread(target=peer.serve_forever, daemon=True)
     thread.start()
     url = f'http://127.0.0.1:{peer.server_port}/v1'
+    # Each pressure turn adds ~3,600 rough tokens, so the uncompressed history is ~12,000 before
+    # PRESSURE_3 and ~15,600 before PRESSURE_4. The threshold sits halfway: compaction lands on
+    # PRESSURE_4 and PRESSURE_1 falls in the summarized middle. At 12,000 the PRESSURE_3 estimate
+    # sat on the threshold, and two more system-prompt characters (paths, dates) moved compaction
+    # one turn earlier, leaving PRESSURE_1 in the protected tail.
     (home / 'config.yaml').write_text(json.dumps({
         'gateway': {'multiplex_profiles': False},
         'model': {'provider': 'custom', 'default': 'original', 'base_url': url, 'context_length': 64000},
         'auxiliary': {'title_generation': {'enabled': False},
                       'compression': {'provider': 'custom', 'model': 'summary', 'base_url': url}},
-        'compression': {'protect_first_n': 1, 'protect_last_n': 2, 'threshold_tokens': 12000,
+        'compression': {'protect_first_n': 1, 'protect_last_n': 2, 'threshold_tokens': 13800,
                         'threshold': 0.5, 'in_place': False},
         'platform_toolsets': {'cli': []}}))
     (home / 'models_dev_cache.json').write_text(json.dumps({'custom': {'id': 'custom', 'models': {
@@ -138,6 +143,8 @@ def test_followers_survive_compression_and_restart_in_order_exactly_once(tmp_pat
             else:
                 raise AssertionError('automatic compression never published')
             compacting = params
+            # Fails here, not at the follower wire check below, if the sizing above drifts.
+            assert compacting['input_id'] == 'pressure-4', f"compaction landed on {compacting['input_id']}"
             children = rows('SELECT id FROM sessions WHERE parent_session_id=?', (sid,))
             assert len(children) == 1, children
             receipts = {compacting['input_id']: accepted['admission_id']}
