@@ -3004,6 +3004,18 @@ def _strip_media_directives(text: str) -> str:
 
 
 
+def _may_answer_clarify(event: "MessageEvent") -> bool:
+    """A forwarded message is never a command, but it may answer a question.
+
+    Forwarded Telegram input loses gateway control (no commands, no bare
+    approvals); a pending ``clarify`` still accepts it, e.g. a forwarded
+    invoice in reply to "which invoice?".
+    """
+
+    metadata = getattr(event, "metadata", None) or {}
+    return bool(event.allow_gateway_control or metadata.get("forwarded"))
+
+
 def _record_inbound(event: "MessageEvent", *, busy: bool) -> None:
     """Hand an inbound event to the ledger; a failure there never stops dispatch."""
 
@@ -6361,7 +6373,7 @@ class BasePlatformAdapter(ABC):
             # Same shape as the /approve deadlock fix (PR #4926) — both
             # cases are "agent thread blocked on Event.wait, message must
             # reach the resolver before being treated as a new turn."
-            if not cmd and event.allow_gateway_control:
+            if not cmd and _may_answer_clarify(event):
                 try:
                     from tools import clarify_gateway as _clarify_mod
                     _has_text_clarify = (

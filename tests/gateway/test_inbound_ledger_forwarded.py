@@ -405,3 +405,115 @@ class TestTurnMarker:
         finally:
             clear_session_vars(tokens)
         assert markers == [False, expected]
+
+
+class TestForwardedRepliesStillAnswerClarify:
+    @staticmethod
+    def _forwarded(session_source):
+        return MessageEvent(
+            text="Factura 123, 450 lei",
+            message_type=MessageType.TEXT,
+            source=session_source,
+            message_id="msg9",
+            metadata={"forwarded": True},
+            allow_gateway_control=False,
+        )
+
+    def test_helper(self):
+        from gateway.platforms.base import _may_answer_clarify
+
+        assert _may_answer_clarify(_event("1")) is True
+        assert _may_answer_clarify(_event("1", forwarded=True)) is True
+        internal = _event("1")
+        internal.allow_gateway_control = False
+        assert _may_answer_clarify(internal) is False
+
+    @pytest.mark.asyncio
+    async def test_the_runner_intercept_takes_a_forwarded_answer(self):
+        from tests.gateway import test_clarify_thread_followup_not_swallowed as h
+        from tools import clarify_gateway as cm
+
+        h._clear_clarify_state()
+        runner = h._make_runner(h._StubAdapter())
+        cm.register("cl-open", h.SESSION_KEY, "Care e factura?", None)
+        event = self._forwarded(h._event("x").source)
+        await h._dispatch(runner, event)
+        with cm._lock:
+            entry = cm._entries.get("cl-open")
+        assert entry is not None and entry.event.is_set()
+        assert entry.response == "Factura 123, 450 lei"
+        h._clear_clarify_state()
+
+    @pytest.mark.asyncio
+    async def test_a_busy_session_routes_a_forwarded_answer_to_clarify(self, monkeypatch):
+        from tests.gateway import test_clarify_thread_followup_not_swallowed as h
+        from tools import clarify_gateway as cm
+
+        h._clear_clarify_state()
+        adapter = h._StubAdapter()
+        adapter._message_handler = AsyncMock(return_value=None)
+        event = self._forwarded(h._event("x").source)
+        from gateway.session import build_session_key
+
+        key = build_session_key(event.source, group_sessions_per_user=True,
+                                thread_sessions_per_user=False, profile=None)
+        adapter._active_sessions[key] = asyncio.Event()
+        monkeypatch.setattr(adapter, "_heal_stale_session_lock", lambda _key: None)
+        cm.register("cl-open", key, "Care e factura?", None)
+        await adapter.handle_message(event)
+        adapter._message_handler.assert_awaited_once_with(event)
+        assert key not in adapter._pending_messages
+        h._clear_clarify_state()
+
+
+class TestFollowUpWithoutEvent:
+    @pytest.mark.asyncio
+    async def test_a_leftover_steer_turn_is_internal(self, monkeypatch, tmp_path):
+        from gateway.session import SessionSource as Source
+        from gateway.session_context import (
+            clear_session_vars,
+            current_turn_is_internal,
+            set_current_message_context,
+            set_session_vars,
+        )
+        from tests.gateway.test_queued_native_image_session_key import (
+            CaptureAdapter,
+            CaptureQueuedNativeImageAgent,
+            _make_runner,
+        )
+
+        markers = []
+
+        class Agent(CaptureQueuedNativeImageAgent):
+            calls = []
+
+            def run_conversation(self, message, conversation_history=None, task_id=None):
+                markers.append(current_turn_is_internal())
+                result = super().run_conversation(message, conversation_history, task_id)
+                if len(type(self).calls) == 1:
+                    result["pending_steer"] = "steered follow-up"
+                return result
+
+        fake_dotenv = types.ModuleType("dotenv")
+        fake_dotenv.load_dotenv = lambda *args, **kwargs: None
+        monkeypatch.setitem(sys.modules, "dotenv", fake_dotenv)
+        fake_run_agent = types.ModuleType("run_agent")
+        fake_run_agent.AIAgent = Agent
+        monkeypatch.setitem(sys.modules, "run_agent", fake_run_agent)
+        gateway_run = importlib.import_module("gateway.run")
+        monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+        monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "***"})
+
+        adapter = CaptureAdapter()
+        runner = _make_runner(adapter)
+        source = Source(platform=Platform.TELEGRAM, chat_id="chat-1", chat_type="dm")
+        tokens = set_session_vars(platform="telegram", message_id="first-1")
+        set_current_message_context("first-1", None, None)
+        try:
+            await runner._run_agent(
+                message="first turn", context_prompt="", history=[], source=source,
+                session_id="sess-steer-marker", session_key="agent:main:telegram:dm:chat-1",
+            )
+        finally:
+            clear_session_vars(tokens)
+        assert markers == [False, True]

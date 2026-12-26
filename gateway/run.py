@@ -2750,6 +2750,7 @@ from gateway.platforms.base import (
     EphemeralReply,
     MessageEvent,
     MessageType,
+    _may_answer_clarify,
     _prefix_within_utf16_limit,
     _reply_anchor_for_event,
     build_auto_tts_output_path,
@@ -16624,7 +16625,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         except Exception:
             _pending_clarify = None
         if (
-            allow_gateway_control
+            _may_answer_clarify(event)
             and _pending_clarify is not None
             and _clarify_mod is not None
         ):
