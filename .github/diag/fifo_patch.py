@@ -26,5 +26,15 @@ probe = '''        import glob as _g, os as _os
                     print('DIAG', restart, 'log', Path(_f).name, _line.rstrip()[:400], file=_out)
         _out.close()
 '''
-path.write_text(src.replace(anchor, probe + anchor))
-print('DIAG patched', path)
+src = src.replace(anchor, probe + anchor)
+variant = sys.argv[2] if len(sys.argv) > 2 else 'orig'
+if variant == 't13800':  # threshold halfway between the PRESSURE_3 and PRESSURE_4 estimates
+    assert src.count("'threshold_tokens': 12000") == 1
+    src = src.replace("'threshold_tokens': 12000", "'threshold_tokens': 13800")
+elif variant == 'pad650':  # smaller pressure replies: PRESSURE_3 clearly under 12000
+    assert src.count("'historical detail ' * 700") == 1
+    src = src.replace("'historical detail ' * 700", "'historical detail ' * 650")
+else:
+    assert variant == 'orig', variant
+path.write_text(src)
+print('DIAG patched', path, variant)

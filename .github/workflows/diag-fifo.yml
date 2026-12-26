@@ -1,6 +1,8 @@
 name: diag-fifo
 # Diagnostic only, not for merge: why tests/gateway/test_journey_compress_restart_fifo.py fails in CI
 # shard 11 (FOLLOWER_1 still sees PRESSURE_1 verbatim) on release/magic-0.23.6, while it passed locally.
+# Round 1 showed the cause: the uncompressed estimate before PRESSURE_3 sits on threshold_tokens (12000),
+# so a 2-character system-prompt difference moves compaction one turn earlier. Round 2 tries two margins.
 on:
   push:
     branches: ['diag/fifo-2612']
@@ -8,28 +10,23 @@ permissions:
   contents: read
 jobs:
   fifo:
-    name: fifo ${{ matrix.label }} forkserver=${{ matrix.forkserver }}
+    name: fifo ${{ matrix.variant }} forkserver=${{ matrix.forkserver }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        label: [base-5c001178, pre75-980c45f8]
+        variant: [orig, t13800, pad650]
         forkserver: ['1', '0']
-        include:
-          - label: base-5c001178
-            ref: 5c001178ba2ac5c57a8f91f8d5fa2b84fdcb526a
-          - label: pre75-980c45f8
-            ref: 980c45f838928ec037c1d4f104a046842a200f37
     steps:
       - name: Checkout diag files
         uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:
           path: diag-src
-      - name: Checkout code under test
+      - name: Checkout code under test (release/magic-0.23.6 = 5c001178)
         uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:
-          ref: ${{ matrix.ref }}
+          ref: 5c001178ba2ac5c57a8f91f8d5fa2b84fdcb526a
           path: src
       - name: Move code under test to the workspace root
         shell: bash
@@ -45,31 +42,31 @@ jobs:
           extras: '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "parallel-web", "keychain"]'
           test-environment: 'true'
           prune-python-cache: true
-      - name: Patch the FIFO test with diagnostics
+      - name: Patch the FIFO test with diagnostics and the variant
         shell: bash
-        run: python diag-src/.github/diag/fifo_patch.py tests/gateway/test_journey_compress_restart_fifo.py
-      - name: FIFO test, as in the CI shard
+        run: python diag-src/.github/diag/fifo_patch.py tests/gateway/test_journey_compress_restart_fifo.py ${{ matrix.variant }}
+      - name: FIFO test, twice, as in the CI shard
         shell: bash
         env:
           HERMES_TEST_FORKSERVER: ${{ matrix.forkserver }}
           HERMES_TEST_WORKERS: '4'
           HERMES_TEST_FILE_TIMEOUT: '600'
+          HERMES_TEST_FILE_RETRIES: '0'
           OPENROUTER_API_KEY: ''
           OPENAI_API_KEY: ''
           NOUS_API_KEY: ''
         run: |
           export DIAG_DIR="$RUNNER_TEMP"
-          if scripts/run_tests.sh --files tests/gateway/test_journey_compress_restart_fifo.py -- -v --tb=short > "$RUNNER_TEMP/fifo.txt" 2>&1; then
-            echo "FIFO PASSED"
-          else
-            echo "FIFO FAILED"
-          fi
-          grep -E "PASSED|FAILED|AssertionError|Summary" "$RUNNER_TEMP/fifo.txt" | head -20 || true
-          echo "--- fifo.txt, last 150 lines"
-          tail -n 150 "$RUNNER_TEMP/fifo.txt" | cut -c1-600
+          for i in 1 2; do
+            if scripts/run_tests.sh --files tests/gateway/test_journey_compress_restart_fifo.py -- -v --tb=short > "$RUNNER_TEMP/fifo-$i.txt" 2>&1; then
+              echo "FIFO run $i PASSED"
+            else
+              echo "FIFO run $i FAILED"
+              grep -E "FAILED|AssertionError" "$RUNNER_TEMP/fifo-$i.txt" | head -6 || true
+            fi
+          done
       - name: Diag log
         if: always()
         shell: bash
         run: |
-          cat "$RUNNER_TEMP/diag-fifo.log" 2>/dev/null | cut -c1-2000 || true
-          ls /tmp/diag-fifo.log 2>/dev/null && cut -c1-2000 /tmp/diag-fifo.log || true
+          grep -E "requests" "$RUNNER_TEMP/diag-fifo.log" 2>/dev/null | cut -c1-700 || true
