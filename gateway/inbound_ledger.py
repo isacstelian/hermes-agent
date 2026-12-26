@@ -59,7 +59,7 @@ class InboundEntry:
     seen_at: float
     # time.monotonic() at record time: windows measured on it survive a wall
     # clock that jumps (NTP step, manual change).
-    seen_monotonic: float = 0.0
+    seen_monotonic: float
 
 
 _lock = threading.Lock()
@@ -166,7 +166,9 @@ def record(
                 _entries.popitem(last=False)
             while _entries:
                 oldest = next(iter(_entries.values()))
-                if stamp - oldest.seen_at <= MAX_AGE_SECONDS:
+                # Monotonic, like every window a guard measures: a wall clock
+                # that jumps a day ahead must not evict a recent forward.
+                if entry.seen_monotonic - oldest.seen_monotonic <= MAX_AGE_SECONDS:
                     break
                 _entries.popitem(last=False)
     except Exception:  # noqa: BLE001 - the ledger must never break dispatch
