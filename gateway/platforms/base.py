@@ -6228,6 +6228,16 @@ class BasePlatformAdapter(ABC):
         if not self._message_handler:
             return
 
+        # Record every user event before any busy-session branching: events
+        # that interrupt, steer or queue behind a running turn never reach
+        # pre_gateway_dispatch, and tool guards still need to see them.
+        try:
+            from gateway import inbound_ledger
+
+            inbound_ledger.record(event)
+        except Exception:
+            logger.debug("inbound ledger record failed", exc_info=True)
+
         if event.allow_gateway_control:
             coerce_plaintext_gateway_command(event)
 

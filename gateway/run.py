@@ -18781,6 +18781,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             context.source.message_id,
             getattr(event, "media_urls", None),
             getattr(event, "media_types", None),
+            internal=bool(getattr(event, "internal", False)),
         )
         
         # Read privacy.redact_pii from config (re-read per message)
@@ -29396,6 +29397,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         next_message_id,
                         getattr(pending_event, "media_urls", None),
                         getattr(pending_event, "media_types", None),
+                        internal=bool(getattr(pending_event, "internal", False)),
                     )
                     if self._is_goal_continuation_event(pending_event) and not self._goal_still_active_for_session(session_id):
                         logger.info(

@@ -38,7 +38,7 @@ needs to replace the import + call site:
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Iterator
+from typing import Any, Iterator, Optional
 
 # Sentinel to distinguish "never set in this context" from "explicitly set to empty".
 # When a contextvar holds _UNSET, we fall back to os.environ (CLI/cron compat).
@@ -107,6 +107,14 @@ _SESSION_PROFILE: ContextVar = ContextVar("HERMES_SESSION_PROFILE", default=_UNS
 # so they never enter subprocess environments or model-visible tool arguments.
 _CURRENT_ATTACHMENTS: ContextVar = ContextVar(
     "HERMES_CURRENT_ATTACHMENTS", default=_UNSET
+)
+
+# Whether the current logical turn was started by an internal/system event
+# (background-process or subagent completion, startup replay) rather than by a
+# user message. Kept out of ``_VAR_MAP`` like attachments. _UNSET means no
+# gateway turn bound it (CLI, cron, tests).
+_CURRENT_TURN_INTERNAL: ContextVar = ContextVar(
+    "HERMES_CURRENT_TURN_INTERNAL", default=_UNSET
 )
 
 # Per-session cron marker. Unlike the process-global legacy env var, this is
@@ -223,12 +231,22 @@ def set_current_attachments(paths: Any, content_types: Any) -> None:
 
 
 def set_current_message_context(
-    message_id: Any, paths: Any, content_types: Any
+    message_id: Any, paths: Any, content_types: Any, *, internal: bool = False
 ) -> None:
     """Rebind message-scoped metadata before each logical gateway turn."""
 
     _SESSION_MESSAGE_ID.set(str(message_id or ""))
+    _CURRENT_TURN_INTERNAL.set(bool(internal))
     set_current_attachments(paths, content_types)
+
+
+def current_turn_is_internal() -> Optional[bool]:
+    """True/False for a gateway turn; None when no gateway turn bound it."""
+
+    value = _CURRENT_TURN_INTERNAL.get()
+    if value is _UNSET:
+        return None
+    return bool(value)
 
 
 def current_attachments_meta() -> dict[str, Any] | None:
