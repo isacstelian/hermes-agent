@@ -64,7 +64,9 @@ jobs:
           else
             echo "FIFO FAILED"
           fi
-          grep -E "PASSED|FAILED|AssertionError|Summary" "$RUNNER_TEMP/fifo.txt" | head -20
+          grep -E "PASSED|FAILED|AssertionError|Summary" "$RUNNER_TEMP/fifo.txt" | head -20 || true
+          echo "--- fifo.txt, last 150 lines"
+          tail -n 150 "$RUNNER_TEMP/fifo.txt" | cut -c1-600
       - name: Diag log
         if: always()
         shell: bash
