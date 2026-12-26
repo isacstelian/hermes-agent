@@ -3003,6 +3003,30 @@ def _strip_media_directives(text: str) -> str:
     return _strip_media_tag_directives(text)
 
 
+
+def _may_answer_clarify(event: "MessageEvent") -> bool:
+    """A forwarded message is never a command, but it may answer a question.
+
+    Forwarded Telegram input loses gateway control (no commands, no bare
+    approvals); a pending ``clarify`` still accepts it, e.g. a forwarded
+    invoice in reply to "which invoice?".
+    """
+
+    metadata = getattr(event, "metadata", None) or {}
+    return bool(event.allow_gateway_control or metadata.get("forwarded"))
+
+
+def _record_inbound(event: "MessageEvent", *, busy: bool) -> None:
+    """Hand an inbound event to the ledger; a failure there never stops dispatch."""
+
+    try:
+        from gateway import inbound_ledger
+    except Exception:  # pragma: no cover - the module ships with the gateway
+        logger.warning("inbound ledger unavailable", exc_info=True)
+        return
+    inbound_ledger.record(event, busy=busy)
+
+
 class BasePlatformAdapter(ABC):
     """
     Base class for platform adapters.
@@ -6268,6 +6292,11 @@ class BasePlatformAdapter(ABC):
         if session_key in self._active_sessions:
             self._heal_stale_session_lock(session_key)
 
+        # Record every user event before any busy-session branching: events
+        # that interrupt, steer or queue behind a running turn never reach
+        # pre_gateway_dispatch, and tool guards still need to see them.
+        _record_inbound(event, busy=session_key in self._active_sessions)
+
         # Check if there's already an active handler for this session
         if session_key in self._active_sessions:
             # Certain commands must bypass the active-session guard and be
@@ -6344,7 +6373,7 @@ class BasePlatformAdapter(ABC):
             # Same shape as the /approve deadlock fix (PR #4926) — both
             # cases are "agent thread blocked on Event.wait, message must
             # reach the resolver before being treated as a new turn."
-            if not cmd and event.allow_gateway_control:
+            if not cmd and _may_answer_clarify(event):
                 try:
                     from tools import clarify_gateway as _clarify_mod
                     _has_text_clarify = (

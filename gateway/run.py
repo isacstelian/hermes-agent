@@ -2750,6 +2750,7 @@ from gateway.platforms.base import (
     EphemeralReply,
     MessageEvent,
     MessageType,
+    _may_answer_clarify,
     _prefix_within_utf16_limit,
     _reply_anchor_for_event,
     build_auto_tts_output_path,
@@ -6636,6 +6637,18 @@ class TurnRunner:
             "agent_persisted": (ctx.result_holder[0].get("agent_persisted", True) if ctx.result_holder[0] else True),
         }
 
+
+
+
+def _turn_is_internal(event: Any) -> bool:
+    """A turn counts as the user's only when its event is theirs and has its own id.
+
+    Internal events (process/subagent completions, restart replays) and events
+    without a message id (goal continuations, heartbeats) would otherwise
+    inherit the id of an older user message through ``source.message_id``.
+    """
+
+    return bool(getattr(event, "internal", False)) or not getattr(event, "message_id", None)
 
 
 class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, GatewaySlashCommandsMixin):
@@ -16612,7 +16625,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         except Exception:
             _pending_clarify = None
         if (
-            allow_gateway_control
+            _may_answer_clarify(event)
             and _pending_clarify is not None
             and _clarify_mod is not None
         ):
@@ -18781,6 +18794,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             context.source.message_id,
             getattr(event, "media_urls", None),
             getattr(event, "media_types", None),
+            internal=_turn_is_internal(event),
         )
         
         # Read privacy.redact_pii from config (re-read per message)
@@ -29396,6 +29410,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         next_message_id,
                         getattr(pending_event, "media_urls", None),
                         getattr(pending_event, "media_types", None),
+                        internal=_turn_is_internal(pending_event),
                     )
                     if self._is_goal_continuation_event(pending_event) and not self._goal_still_active_for_session(session_id):
                         logger.info(
@@ -29427,7 +29442,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     next_channel_prompt = getattr(pending_event, "channel_prompt", None)
                     next_message_type = getattr(pending_event, "message_type", None)
                 else:
-                    set_current_message_context(None, None, None)
+                    set_current_message_context(None, None, None, internal=True)
 
                 # Clear the completed streaming marker from the prior logical
                 # turn so the recursive turn's streaming TTS is not suppressed
