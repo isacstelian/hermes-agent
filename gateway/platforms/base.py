@@ -3003,6 +3003,18 @@ def _strip_media_directives(text: str) -> str:
     return _strip_media_tag_directives(text)
 
 
+
+def _record_inbound(event: "MessageEvent", *, busy: bool) -> None:
+    """Hand an inbound event to the ledger; a failure there never stops dispatch."""
+
+    try:
+        from gateway import inbound_ledger
+    except Exception:  # pragma: no cover - the module ships with the gateway
+        logger.warning("inbound ledger unavailable", exc_info=True)
+        return
+    inbound_ledger.record(event, busy=busy)
+
+
 class BasePlatformAdapter(ABC):
     """
     Base class for platform adapters.
@@ -6228,16 +6240,6 @@ class BasePlatformAdapter(ABC):
         if not self._message_handler:
             return
 
-        # Record every user event before any busy-session branching: events
-        # that interrupt, steer or queue behind a running turn never reach
-        # pre_gateway_dispatch, and tool guards still need to see them.
-        try:
-            from gateway import inbound_ledger
-
-            inbound_ledger.record(event)
-        except Exception:
-            logger.debug("inbound ledger record failed", exc_info=True)
-
         if event.allow_gateway_control:
             coerce_plaintext_gateway_command(event)
 
@@ -6277,6 +6279,11 @@ class BasePlatformAdapter(ABC):
         # this is the split-brain tail described in issue #11016.
         if session_key in self._active_sessions:
             self._heal_stale_session_lock(session_key)
+
+        # Record every user event before any busy-session branching: events
+        # that interrupt, steer or queue behind a running turn never reach
+        # pre_gateway_dispatch, and tool guards still need to see them.
+        _record_inbound(event, busy=session_key in self._active_sessions)
 
         # Check if there's already an active handler for this session
         if session_key in self._active_sessions:

@@ -533,7 +533,7 @@ from gateway.platforms.helpers import (
     compile_mention_patterns,
     convert_table_to_bullets as _wrap_markdown_tables,
 )
-from gateway.inbound_ledger import merge_forwarded
+from gateway.inbound_ledger import note_merge
 
 
 def _telegram_message_is_forwarded(message: Any) -> bool:
@@ -546,6 +546,16 @@ def _telegram_message_is_forwarded(message: Any) -> bool:
         or getattr(message, "forward_from_chat", None)
         or getattr(message, "forward_sender_name", None)
         or getattr(message, "is_automatic_forward", False)
+    )
+
+
+def _telegram_reply_is_forwarded(message: Any) -> bool:
+    """True when the message replies to or quotes a forwarded/foreign message."""
+
+    reply = getattr(message, "reply_to_message", None)
+    return bool(
+        (reply is not None and _telegram_message_is_forwarded(reply))
+        or getattr(message, "external_reply", None)
     )
 
 
@@ -10584,7 +10594,7 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
             event._last_chunk_len = chunk_len  # type: ignore[attr-defined]
             self._pending_text_batches[key] = event
         else:
-            merge_forwarded(existing, event)
+            note_merge(existing, event)
             # Append text from the follow-up chunk
             if event.text:
                 existing.text = f"{existing.text}\n{event.text}" if existing.text else event.text
@@ -10708,7 +10718,7 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
         if existing is None:
             self._pending_photo_batches[batch_key] = event
         else:
-            merge_forwarded(existing, event)
+            note_merge(existing, event)
             existing.media_urls.extend(event.media_urls)
             existing.media_types.extend(event.media_types)
             if event.text:
@@ -11063,7 +11073,7 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
         if existing is None:
             self._media_group_events[media_group_id] = event
         else:
-            merge_forwarded(existing, event)
+            note_merge(existing, event)
             existing.media_urls.extend(event.media_urls)
             existing.media_types.extend(event.media_types)
             if event.text:
@@ -11490,8 +11500,11 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
         metadata: Dict[str, Any] = {}
         if self._telegram_auto_authorized_group_event_active(source):
             metadata["telegram_auto_authorized_group_active"] = True
-        if _telegram_message_is_forwarded(message):
+        forwarded = _telegram_message_is_forwarded(message)
+        if forwarded:
             metadata["forwarded"] = True
+        if _telegram_reply_is_forwarded(message):
+            metadata["reply_to_forwarded"] = True
 
         return MessageEvent(
             text=message.text or "",
@@ -11506,6 +11519,9 @@ class TelegramAdapter(MediaRetryMixin, BasePlatformAdapter):
             channel_prompt=_channel_prompt,
             metadata=metadata,
             timestamp=message.date,
+            # Forwarded text is someone else's words: never a gateway command
+            # and never a bare "yes" for a pending approval.
+            allow_gateway_control=not forwarded,
         )
 
     # ── Message reactions (processing lifecycle) ──────────────────────────
