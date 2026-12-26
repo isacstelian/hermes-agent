@@ -57,12 +57,16 @@ class InboundEntry:
     busy: bool
     seq: int
     seen_at: float
+    # time.monotonic() at record time: windows measured on it survive a wall
+    # clock that jumps (NTP step, manual change).
+    seen_monotonic: float = 0.0
 
 
 _lock = threading.Lock()
 _entries: "OrderedDict[tuple[str, str, str], InboundEntry]" = OrderedDict()
 _seq = itertools.count(1)
 _degraded_at: Optional[float] = None
+_degraded_monotonic: Optional[float] = None
 
 
 def _flag(event: Any, key: str) -> bool:
@@ -105,13 +109,19 @@ def _is_command(event: Any) -> bool:
     return str(getattr(event, "text", "") or "").lstrip().startswith("/")
 
 
-def record(event: Any, *, busy: bool, now: Optional[float] = None) -> None:
+def record(
+    event: Any,
+    *,
+    busy: bool,
+    now: Optional[float] = None,
+    monotonic_now: Optional[float] = None,
+) -> None:
     """Remember one inbound user event. Internal/system events are ignored.
 
     Never raises: a failure marks the ledger degraded instead.
     """
 
-    global _degraded_at
+    global _degraded_at, _degraded_monotonic
     try:
         if getattr(event, "internal", False):
             return
@@ -134,6 +144,7 @@ def record(event: Any, *, busy: bool, now: Optional[float] = None) -> None:
             busy=bool(busy),
             seq=next(_seq),
             seen_at=stamp,
+            seen_monotonic=time.monotonic() if monotonic_now is None else monotonic_now,
         )
         # Events without an id still count as "something arrived" for the chat.
         key = (platform, chat_id, message_id or f"no-id-{entry.seq}")
@@ -160,14 +171,22 @@ def record(event: Any, *, busy: bool, now: Optional[float] = None) -> None:
                 _entries.popitem(last=False)
     except Exception:  # noqa: BLE001 - the ledger must never break dispatch
         _degraded_at = time.time() if now is None else now
+        _degraded_monotonic = time.monotonic() if monotonic_now is None else monotonic_now
         logger.warning("inbound ledger: record failed; guards fail closed", exc_info=True)
 
 
-def degraded(*, now: Optional[float] = None) -> bool:
-    if _degraded_at is None:
+def degraded(*, now: Optional[float] = None, monotonic_now: Optional[float] = None) -> bool:
+    """True for an hour after a failed record, by either clock (a jump in one
+    of them cannot end it early)."""
+
+    if _degraded_at is None or _degraded_monotonic is None:
         return False
     stamp = time.time() if now is None else now
-    return stamp - _degraded_at <= DEGRADED_SECONDS
+    mono = time.monotonic() if monotonic_now is None else monotonic_now
+    return (
+        stamp - _degraded_at <= DEGRADED_SECONDS
+        or mono - _degraded_monotonic <= DEGRADED_SECONDS
+    )
 
 
 def lookup(platform: str, chat_id: str, message_id: str) -> Optional[InboundEntry]:
@@ -204,7 +223,8 @@ def previous(entry: InboundEntry) -> Optional[InboundEntry]:
 def clear() -> None:
     """Tests only."""
 
-    global _degraded_at
+    global _degraded_at, _degraded_monotonic
     with _lock:
         _entries.clear()
     _degraded_at = None
+    _degraded_monotonic = None

@@ -143,10 +143,20 @@ class TestLedger:
             def source(self):
                 raise RuntimeError("boom")
 
+        hour = inbound_ledger.DEGRADED_SECONDS
         assert inbound_ledger.degraded() is False
-        inbound_ledger.record(Broken(), busy=False, now=5000.0)
-        assert inbound_ledger.degraded(now=5000.0 + inbound_ledger.DEGRADED_SECONDS) is True
-        assert inbound_ledger.degraded(now=5001.0 + inbound_ledger.DEGRADED_SECONDS) is False
+        inbound_ledger.record(Broken(), busy=False, now=5000.0, monotonic_now=70.0)
+        assert inbound_ledger.degraded(now=5000.0 + hour, monotonic_now=70.0 + hour) is True
+        assert inbound_ledger.degraded(now=5001.0 + hour, monotonic_now=71.0 + hour) is False
+        # A wall clock that jumps a day ahead does not end it early.
+        assert inbound_ledger.degraded(now=5000.0 + 86400, monotonic_now=80.0) is True
+
+    def test_entries_carry_a_monotonic_stamp(self):
+        inbound_ledger.record(_event("100"), busy=False, now=1000.0, monotonic_now=42.0)
+        entry = _entry()
+        assert (entry.seen_at, entry.seen_monotonic) == (1000.0, 42.0)
+        inbound_ledger.record(_event("101"), busy=False)
+        assert _entry("101").seen_monotonic > 0
 
 
 class TestTelegramForwardDetection:
